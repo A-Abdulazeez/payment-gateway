@@ -15,6 +15,23 @@ public class Payment {
 
     protected Payment() {}
 
+    public static Payment createAuthorized(String customerId,
+                                           String orderId,
+                                           Long amount,
+                                           String currency,
+                                           String authorizationId ) {
+        Payment payment = new Payment();
+        payment.customerId = customerId;
+        payment.orderId = orderId;
+        payment.amount = amount;
+        payment.currency = currency;
+        payment.authorizationId = authorizationId;
+        payment.paymentStatus = PaymentStatus.AUTHORIZED;
+
+        return payment;
+
+    }
+
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     @Getter
