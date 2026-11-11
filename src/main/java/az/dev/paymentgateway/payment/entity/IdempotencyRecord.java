@@ -56,4 +56,14 @@ public class IdempotencyRecord {
     protected void onCreate() {
         this.createdAt = Instant.now();
     }
+
+    public void complete(String response) {
+        this.response = response;
+        this.status = IdempotencyStatus.COMPLETED;
+    }
+
+    public void fail() {
+        this.status = IdempotencyStatus.FAILED;
+    }
+
 }
