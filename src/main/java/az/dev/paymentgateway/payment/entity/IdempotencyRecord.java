@@ -5,6 +5,7 @@ import az.dev.paymentgateway.payment.enums.OperationType;
 import jakarta.persistence.*;
 import lombok.Getter;
 
+import java.time.Duration;
 import java.time.Instant;
 
 @Entity
@@ -18,6 +19,7 @@ public class IdempotencyRecord {
         this.operationType = operationType;
         this.requestHash = requestHash;
         this.status = IdempotencyStatus.PROCESSING;
+        this.processingStartedAt = Instant.now();
     }
 
     @Id
@@ -60,6 +62,10 @@ public class IdempotencyRecord {
         this.payment = payment;
     }
 
+    @Column(nullable = false)
+    @Getter
+    private Instant processingStartedAt;
+
 
     @PrePersist
     protected void onCreate() {
@@ -73,6 +79,15 @@ public class IdempotencyRecord {
 
     public void fail() {
         this.status = IdempotencyStatus.FAILED;
+    }
+
+    public void restartProcessing() {
+        this.status = IdempotencyStatus.PROCESSING;
+        this.processingStartedAt = Instant.now();
+    }
+
+    public boolean isProcessingExpired() {
+        return Duration.between(this.processingStartedAt, Instant.now()).toMillis() >= 1;
     }
 
 }
