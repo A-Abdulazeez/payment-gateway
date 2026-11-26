@@ -11,4 +11,13 @@ public class BankClient {
     public BankClient(RestClient restClient) {
         this.restClient = restClient;
     }
+
+    public BankAuthorizationResponse authorize(BankAuthorizationRequest bankAuthorizationRequest, String idempotencyKey) {
+        return restClient.post()
+                .uri("/api/v1/authorizations")
+                .header("Idempotency-Key", idempotencyKey)
+                .body(bankAuthorizationRequest)
+                .retrieve()
+                .body(BankAuthorizationResponse.class);
+    }
 }
