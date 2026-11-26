@@ -7,6 +7,7 @@ import lombok.Getter;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.UUID;
 
 @Entity
 @Table(name = "idempotency_record")
@@ -66,6 +67,9 @@ public class IdempotencyRecord {
     @Getter
     private Instant processingStartedAt;
 
+    @Getter
+    private UUID processingToken;
+
 
     @PrePersist
     protected void onCreate() {
@@ -87,7 +91,11 @@ public class IdempotencyRecord {
     }
 
     public boolean isProcessingExpired() {
-        return Duration.between(this.processingStartedAt, Instant.now()).toMillis() >= 1;
+        return Duration.between(this.processingStartedAt, Instant.now()).toMinutes() >= 1;
+    }
+
+    public void assignProcessingToken(UUID token) {
+        this.processingToken = token;
     }
 
 }
