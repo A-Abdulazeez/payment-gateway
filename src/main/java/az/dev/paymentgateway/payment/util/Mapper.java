@@ -1,8 +1,10 @@
 package az.dev.paymentgateway.payment.util;
 
 import az.dev.paymentgateway.payment.bank.BankAuthorizationRequest;
+import az.dev.paymentgateway.payment.bank.BankCaptureResponse;
 import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
 import az.dev.paymentgateway.payment.entity.Payment;
 
 public class Mapper {
@@ -29,5 +31,19 @@ public class Mapper {
         authorizePaymentResponse.setPaymentStatus(payment.getPaymentStatus());
 
         return authorizePaymentResponse;
+    }
+
+    public static CapturePaymentResponse map(Payment payment, BankCaptureResponse response) {
+        CapturePaymentResponse capturePaymentResponse = new CapturePaymentResponse();
+        capturePaymentResponse.setPaymentId(payment.getId());
+        capturePaymentResponse.setAmount(payment.getAmount());
+        capturePaymentResponse.setCurrency(payment.getCurrency());
+        capturePaymentResponse.setAuthorizationId(payment.getAuthorizationId());
+        capturePaymentResponse.setOrderId(payment.getOrderId());
+        capturePaymentResponse.setPaymentStatus(payment.getPaymentStatus());
+        capturePaymentResponse.setCaptureId(response.getCaptureId());
+        capturePaymentResponse.setCapturedAt(response.getCapturedAt());
+        return capturePaymentResponse;
+
     }
 }

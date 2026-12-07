@@ -1,8 +1,10 @@
 package az.dev.paymentgateway.payment.service;
 
 import az.dev.paymentgateway.payment.bank.BankAuthorizationResponse;
+import az.dev.paymentgateway.payment.bank.BankCaptureResponse;
 import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
 import az.dev.paymentgateway.payment.entity.IdempotencyRecord;
 import az.dev.paymentgateway.payment.entity.Payment;
 import az.dev.paymentgateway.payment.entity.PaymentHistory;
@@ -88,5 +90,28 @@ public class PaymentPersistenceServiceImpl implements PaymentPersistenceService 
         idempotencyRecordRepository.save(lockedIdempotencyRecord);
 
         return authorizePaymentResponse;
+    }
+
+    @Override
+    @Transactional
+    public CapturePaymentResponse saveCapturedPayment(Long paymentId, BankCaptureResponse bankCaptureResponse, IdempotencyRecord idempotencyRecord, UUID processingToken) {
+        Payment lockedPayment = paymentRepository.findByIdWithLock(paymentId).orElseThrow();
+        IdempotencyRecord lockedIdempotencyRecord = idempotencyRecordRepository.findByIdempotencyKeyLock(idempotencyRecord.getIdempotencyKey()).orElseThrow();
+        if (!processingToken.equals(lockedIdempotencyRecord.getProcessingToken())) throw new ResponseStatusException(HttpStatus.CONFLICT);
+
+        lockedPayment.markCaptured(bankCaptureResponse.getCaptureId());
+        PaymentHistory paymentHistory = new PaymentHistory(
+                lockedPayment,
+                PaymentStatus.AUTHORIZED,
+                PaymentStatus.CAPTURED
+        );
+        paymentHistoryRepository.save(paymentHistory);
+
+        CapturePaymentResponse response = map(lockedPayment, bankCaptureResponse);
+        String serializeResponseToJson = objectMapper.writeValueAsString(response);
+        lockedIdempotencyRecord.complete(serializeResponseToJson);
+        idempotencyRecordRepository.save(lockedIdempotencyRecord);
+
+        return response;
     }
 }
