@@ -1,8 +1,10 @@
 package az.dev.paymentgateway.payment.service;
 
 import az.dev.paymentgateway.payment.bank.BankAuthorizationResponse;
+import az.dev.paymentgateway.payment.bank.BankCaptureResponse;
 import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
 import az.dev.paymentgateway.payment.entity.IdempotencyRecord;
 import az.dev.paymentgateway.payment.entity.Payment;
 import az.dev.paymentgateway.payment.entity.PaymentHistory;
@@ -24,6 +26,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.Instant;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
@@ -55,6 +58,9 @@ public class PaymentPersistenceServiceImplTest {
     private IdempotencyRecord idempotencyRecord;
     private Payment payment;
     private UUID processingToken;
+    private BankCaptureResponse captureBankResponse;
+    private IdempotencyRecord captureIdempotencyRecord;
+    private UUID captureProcessingToken;
 
     @BeforeEach
     public void setUp() {
@@ -82,10 +88,47 @@ public class PaymentPersistenceServiceImplTest {
                 "USD",
                 "auth-001"
         );
+
+        captureProcessingToken = UUID.randomUUID();
+
+        captureIdempotencyRecord = new IdempotencyRecord(
+                "capture-key-001",
+                OperationType.CAPTURE,
+                "capture-hash"
+        );
+        captureIdempotencyRecord.assignProcessingToken(captureProcessingToken);
+
+        captureBankResponse = new BankCaptureResponse();
+        captureBankResponse.setCaptureId("capture-001");
+        captureBankResponse.setAuthorizationId("auth-001");
+        captureBankResponse.setStatus("captured");
+        captureBankResponse.setAmount(1000L);
+        captureBankResponse.setCurrency("USD");
     }
 
     private void mockLockedRecord() {
         when(idempotencyRecordRepository.findByIdempotencyKeyLock("auth-key-001")).thenReturn(Optional.of(idempotencyRecord));
+    }
+
+    private IdempotencyRecord createCaptureRecord() {
+        IdempotencyRecord record = new IdempotencyRecord(
+                "capture-key-001",
+                OperationType.CAPTURE,
+                "capture-request-hash"
+        );
+        record.assignProcessingToken(processingToken);
+        return record;
+    }
+
+    private BankCaptureResponse createBankCaptureResponse() {
+        BankCaptureResponse response = new BankCaptureResponse();
+        response.setCaptureId("capture-001");
+        response.setAuthorizationId("auth-001");
+        response.setStatus("captured");
+        response.setAmount(1000L);
+        response.setCurrency("USD");
+        response.setCapturedAt(Instant.now());
+        return response;
     }
 
     @Test
@@ -323,5 +366,123 @@ public class PaymentPersistenceServiceImplTest {
                 .thenThrow(new RuntimeException("Save failed"));
 
         assertThrows(RuntimeException.class, () -> paymentPersistenceService.recoverAuthorizedPayment(idempotencyRecord, processingToken));
+    }
+
+    @Test
+    public void shouldSaveCapturedPaymentSuccessfully() throws Exception {
+        Long paymentId = 1L;
+        IdempotencyRecord captureRecord = createCaptureRecord();
+        BankCaptureResponse captureResponse = createBankCaptureResponse();
+
+        when(paymentRepository.findByIdWithLock(paymentId))
+                .thenReturn(Optional.of(payment));
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("capture-key-001"))
+                .thenReturn(Optional.of(captureRecord));
+
+        when(objectMapper.writeValueAsString(any(CapturePaymentResponse.class)))
+                .thenReturn("{}");
+
+        CapturePaymentResponse result = paymentPersistenceService.saveCapturedPayment(
+                paymentId, captureResponse, captureRecord, processingToken
+        );
+
+        assertNotNull(result);
+        assertEquals(PaymentStatus.CAPTURED, payment.getPaymentStatus());
+        assertEquals("capture-001", payment.getCaptureId());
+        assertEquals(IdempotencyStatus.COMPLETED, captureRecord.getStatus());
+
+        verify(paymentHistoryRepository).save(any(PaymentHistory.class));
+        verify(idempotencyRecordRepository).save(captureRecord);
+    }
+
+    @Test
+    public void shouldRejectInvalidProcessingTokenWhenSavingCapturedPayment() {
+        Long paymentId = 1L;
+        IdempotencyRecord captureRecord = createCaptureRecord();
+        UUID wrongToken = UUID.randomUUID();
+
+        when(paymentRepository.findByIdWithLock(paymentId))
+                .thenReturn(Optional.of(payment));
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("capture-key-001"))
+                .thenReturn(Optional.of(captureRecord));
+
+        assertThrows(ResponseStatusException.class, () ->
+                paymentPersistenceService.saveCapturedPayment(
+                        paymentId,
+                        createBankCaptureResponse(),
+                        captureRecord,
+                        wrongToken
+                )
+        );
+
+        assertEquals(PaymentStatus.AUTHORIZED, payment.getPaymentStatus());
+        verify(paymentHistoryRepository, never()).save(any());
+    }
+
+    @Test
+    public void shouldThrowWhenPaymentDoesNotExistWhenSavingCapturedPayment() {
+        Long paymentId = 1L;
+
+        when(paymentRepository.findByIdWithLock(paymentId))
+                .thenReturn(Optional.empty());
+
+        assertThrows(NoSuchElementException.class, () ->
+                paymentPersistenceService.saveCapturedPayment(
+                        paymentId,
+                        createBankCaptureResponse(),
+                        createCaptureRecord(),
+                        processingToken
+                )
+        );
+    }
+
+    @Test
+    public void shouldThrowWhenIdempotencyRecordDoesNotExistWhenSavingCapturedPayment() {
+        Long paymentId = 1L;
+        IdempotencyRecord captureRecord = createCaptureRecord();
+
+        when(paymentRepository.findByIdWithLock(paymentId))
+                .thenReturn(Optional.of(payment));
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("capture-key-001"))
+                .thenReturn(Optional.empty());
+
+        assertThrows(NoSuchElementException.class, () ->
+                paymentPersistenceService.saveCapturedPayment(
+                        paymentId,
+                        createBankCaptureResponse(),
+                        captureRecord,
+                        processingToken
+                )
+        );
+
+        assertEquals(PaymentStatus.AUTHORIZED, payment.getPaymentStatus());
+        verify(paymentHistoryRepository, never()).save(any());
+    }
+
+    @Test
+    public void shouldPropagateSerializationExceptionWhenSavingCapturedPayment() throws Exception {
+        Long paymentId = 1L;
+        IdempotencyRecord captureRecord = createCaptureRecord();
+
+        when(paymentRepository.findByIdWithLock(paymentId))
+                .thenReturn(Optional.of(payment));
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("capture-key-001"))
+                .thenReturn(Optional.of(captureRecord));
+
+        when(objectMapper.writeValueAsString(any(CapturePaymentResponse.class)))
+                .thenThrow(new RuntimeException("Serialization failed"));
+
+        assertThrows(RuntimeException.class, () ->
+                paymentPersistenceService.saveCapturedPayment(
+                        paymentId,
+                        createBankCaptureResponse(),
+                        captureRecord,
+                        processingToken
+                )
+        );
     }
 }
