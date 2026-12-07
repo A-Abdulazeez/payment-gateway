@@ -1,6 +1,7 @@
 package az.dev.paymentgateway.payment.entity;
 
 import az.dev.paymentgateway.payment.enums.PaymentStatus;
+import az.dev.paymentgateway.payment.repository.PaymentRepository;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
@@ -94,6 +95,15 @@ public class Payment {
     @OneToMany(mappedBy = "payment")
     @Getter
     private List<PaymentHistory> history = new ArrayList<>();
+
+
+    public void markCaptured(String captureId) {
+        if (this.paymentStatus != PaymentStatus.AUTHORIZED) {
+            throw new IllegalStateException("Payment status is not AUTHORIZED");
+        }
+        this.captureId = captureId;
+        this.paymentStatus = PaymentStatus.CAPTURED;
+    }
 
 
 

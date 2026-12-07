@@ -54,8 +54,8 @@ public class IdempotencyRecord {
     @Getter
     private Instant createdAt;
 
-    @OneToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "payment_id", unique = true,  nullable = true)
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "payment_id")
     @Getter
     private Payment payment;
 
