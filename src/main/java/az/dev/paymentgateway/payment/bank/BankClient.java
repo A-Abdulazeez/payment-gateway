@@ -20,4 +20,13 @@ public class BankClient {
                 .retrieve()
                 .body(BankAuthorizationResponse.class);
     }
+
+    public BankCaptureResponse capture(BankCaptureRequest bankCaptureRequest, String idempotencyKey) {
+        return restClient.post()
+                .uri("/api/v1/captures")
+                .header("Idempotency-Key", idempotencyKey)
+                .body(bankCaptureRequest)
+                .retrieve()
+                .body(BankCaptureResponse.class);
+    }
 }
