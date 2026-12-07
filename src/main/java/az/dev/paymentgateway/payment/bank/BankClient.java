@@ -29,4 +29,13 @@ public class BankClient {
                 .retrieve()
                 .body(BankCaptureResponse.class);
     }
+
+    public BankVoidResponse voidPayment(BankVoidRequest bankVoidRequest, String idempotencyKey) {
+        return restClient.post()
+                .uri("/api/v1/voids")
+                .header("Idempotency-Key", idempotencyKey)
+                .body(bankVoidRequest)
+                .retrieve()
+                .body(BankVoidResponse.class);
+    }
 }

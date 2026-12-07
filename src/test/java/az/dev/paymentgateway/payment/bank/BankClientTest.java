@@ -141,5 +141,52 @@ public class BankClientTest {
         mockServer.verify();
     }
 
+    @Test
+    public void shouldSendVoidRequestSuccessfully() {
+        String key = "void-test-001";
+
+        BankVoidRequest request = new BankVoidRequest("auth_test_001");
+
+        mockServer.expect(requestTo("http://localhost:8787/api/v1/voids"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("Idempotency-Key", key))
+                .andExpect(content().contentType(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.authorization_id").value("auth_test_001"))
+                .andRespond(withSuccess("""
+                {
+                    "void_id": "void_test_001",
+                    "authorization_id": "auth_test_001",
+                    "status": "voided",
+                    "voided_at": "2026-12-07T10:00:00Z"
+                }
+                """, MediaType.APPLICATION_JSON));
+
+        BankVoidResponse response = bankClient.voidPayment(request, key);
+
+        assertNotNull(response);
+        assertEquals("void_test_001", response.getVoidId());
+        assertEquals("auth_test_001", response.getAuthorizationId());
+        assertEquals("voided", response.getStatus());
+        assertNotNull(response.getVoidedAt());
+
+        mockServer.verify();
+    }
+
+    @Test
+    public void shouldThrowWhenBankRejectsVoid() {
+        String key = "void-rejected-001";
+
+        BankVoidRequest request = new BankVoidRequest("auth_test_001");
+
+        mockServer.expect(requestTo("http://localhost:8787/api/v1/voids"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("Idempotency-Key", key))
+                .andRespond(withStatus(HttpStatus.CONFLICT));
+
+        assertThrows(HttpClientErrorException.class, () -> bankClient.voidPayment(request, key));
+
+        mockServer.verify();
+    }
+
 
 }
