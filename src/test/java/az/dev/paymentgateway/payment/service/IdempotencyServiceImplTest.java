@@ -55,6 +55,12 @@ public class IdempotencyServiceImplTest {
         field.set(idempotencyRecord, Instant.now().minusSeconds(120));
     }
 
+    private IdempotencyRecord createCaptureRecord(String key) {
+        IdempotencyRecord record = new IdempotencyRecord(key, OperationType.CAPTURE, "capture-hash");
+        record.assignProcessingToken(UUID.randomUUID());
+        return record;
+    }
+
 
     @Test
     public void shouldCreateIdempotencyRecordSuccessfully() {
@@ -263,5 +269,87 @@ public class IdempotencyServiceImplTest {
                 .thenThrow(new RuntimeException("Database error"));
 
         assertThrows(RuntimeException.class, () -> idempotencyService.restartFailedRecord("auth-key-001"));
+    }
+
+    @Test
+    public void shouldCreateCaptureIdempotencyRecordSuccessfully() {
+        when(idempotencyRecordRepository.save(any(IdempotencyRecord.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        IdempotencyRecord result = idempotencyService.createRecord("capture-key-001", OperationType.CAPTURE, "capture-hash");
+
+        assertNotNull(result);
+        assertEquals(OperationType.CAPTURE, result.getOperationType());
+        assertEquals("capture-key-001", result.getIdempotencyKey());
+        assertEquals(IdempotencyStatus.PROCESSING, result.getStatus());
+        assertNotNull(result.getProcessingToken());
+    }
+
+    @Test
+    public void shouldClaimExpiredCaptureRecord() throws Exception {
+        IdempotencyRecord record = createCaptureRecord("capture-key-002");
+
+        Field field = IdempotencyRecord.class.getDeclaredField("processingStartedAt");
+        field.setAccessible(true);
+        field.set(record, Instant.now().minusSeconds(120));
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("capture-key-002"))
+                .thenReturn(Optional.of(record));
+
+        UUID previousToken = record.getProcessingToken();
+
+        RecoveryClaim result = idempotencyService.claimRecovery("capture-key-002");
+
+        assertSame(record, result.idempotencyRecord());
+        assertFalse(result.paymentExists());
+        assertEquals(IdempotencyStatus.PROCESSING, record.getStatus());
+        assertNotEquals(previousToken, record.getProcessingToken());
+
+        verify(idempotencyRecordRepository).save(record);
+    }
+
+    @Test
+    public void shouldRejectRecoveryWhenCaptureHasNotExpired() {
+        IdempotencyRecord record = createCaptureRecord("capture-key-003");
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("capture-key-003"))
+                .thenReturn(Optional.of(record));
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> idempotencyService.claimRecovery("capture-key-003"));
+
+        assertEquals(HttpStatus.CONFLICT, exception.getStatusCode());
+    }
+
+    @Test
+    public void shouldRestartFailedCaptureRecordSuccessfully() {
+        IdempotencyRecord record = createCaptureRecord("capture-key-004");
+        record.fail();
+
+        UUID previousToken = record.getProcessingToken();
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("capture-key-004"))
+                .thenReturn(Optional.of(record));
+
+        IdempotencyRecord result = idempotencyService.restartFailedRecord("capture-key-004");
+
+        assertSame(record, result);
+        assertEquals(IdempotencyStatus.PROCESSING, result.getStatus());
+        assertNotEquals(previousToken, result.getProcessingToken());
+    }
+
+    @Test
+    public void shouldRejectRestartingProcessingCaptureRecord() {
+        IdempotencyRecord record = createCaptureRecord("capture-key-005");
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("capture-key-005"))
+                .thenReturn(Optional.of(record));
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> idempotencyService.restartFailedRecord("capture-key-005"));
+
+        assertEquals(HttpStatus.CONFLICT, exception.getStatusCode());
     }
 }
