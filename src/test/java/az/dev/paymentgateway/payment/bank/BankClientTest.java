@@ -85,5 +85,61 @@ public class BankClientTest {
         mockServer.verify();
     }
 
+    @Test
+    public void shouldSendCaptureRequestSuccessfully() {
+        String key = "capture-test-001";
+
+        BankCaptureRequest request = new BankCaptureRequest();
+        request.setAuthorizationId("auth_test_001");
+        request.setAmount(10000L);
+
+        mockServer.expect(requestTo("http://localhost:8787/api/v1/captures"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("Idempotency-Key", key))
+                .andExpect(content().contentType(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.authorization_id").value("auth_test_001"))
+                .andExpect(jsonPath("$.amount").value(10000))
+                .andRespond(withSuccess("""
+                    {
+                        "capture_id": "cap_test_001",
+                        "authorization_id": "auth_test_001",
+                        "status": "captured",
+                        "amount": 10000,
+                        "currency": "USD",
+                        "captured_at": "2026-12-04T10:00:00Z"
+                    }
+                    """, MediaType.APPLICATION_JSON));
+
+        BankCaptureResponse response = bankClient.capture(request, key);
+
+        assertNotNull(response);
+        assertEquals("cap_test_001", response.getCaptureId());
+        assertEquals("auth_test_001", response.getAuthorizationId());
+        assertEquals("captured", response.getStatus());
+        assertEquals(10000L, response.getAmount());
+        assertEquals("USD", response.getCurrency());
+
+        mockServer.verify();
+    }
+
+    @Test
+    public void shouldThrowWhenBankRejectsCapture() {
+        String key = "capture-rejected-001";
+
+        BankCaptureRequest request = new BankCaptureRequest();
+        request.setAuthorizationId("auth_test_001");
+        request.setAmount(10000L);
+
+        mockServer.expect(requestTo("http://localhost:8787/api/v1/captures"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("Idempotency-Key", key))
+                .andRespond(withStatus(HttpStatus.CONFLICT));
+
+        assertThrows(HttpClientErrorException.class,
+                () -> bankClient.capture(request, key));
+
+        mockServer.verify();
+    }
+
 
 }
