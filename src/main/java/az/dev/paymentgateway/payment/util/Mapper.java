@@ -2,9 +2,11 @@ package az.dev.paymentgateway.payment.util;
 
 import az.dev.paymentgateway.payment.bank.BankAuthorizationRequest;
 import az.dev.paymentgateway.payment.bank.BankCaptureResponse;
+import az.dev.paymentgateway.payment.bank.BankVoidResponse;
 import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.VoidPaymentResponse;
 import az.dev.paymentgateway.payment.entity.Payment;
 
 public class Mapper {
@@ -45,5 +47,19 @@ public class Mapper {
         capturePaymentResponse.setCapturedAt(response.getCapturedAt());
         return capturePaymentResponse;
 
+    }
+
+    public static VoidPaymentResponse map(Payment payment, BankVoidResponse response) {
+        VoidPaymentResponse  voidPaymentResponse = new VoidPaymentResponse();
+        voidPaymentResponse.setPaymentId(payment.getId());
+        voidPaymentResponse.setAmount(payment.getAmount());
+        voidPaymentResponse.setCurrency(payment.getCurrency());
+        voidPaymentResponse.setAuthorizationId(payment.getAuthorizationId());
+        voidPaymentResponse.setOrderId(payment.getOrderId());
+        voidPaymentResponse.setPaymentStatus(payment.getPaymentStatus());
+        voidPaymentResponse.setVoidId(response.getVoidId());
+        voidPaymentResponse.setVoidedAt(response.getVoidedAt());
+
+        return voidPaymentResponse;
     }
 }
