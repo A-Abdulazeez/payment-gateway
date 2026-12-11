@@ -2,9 +2,11 @@ package az.dev.paymentgateway.payment.service;
 
 import az.dev.paymentgateway.payment.bank.BankAuthorizationResponse;
 import az.dev.paymentgateway.payment.bank.BankCaptureResponse;
+import az.dev.paymentgateway.payment.bank.BankVoidResponse;
 import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.VoidPaymentResponse;
 import az.dev.paymentgateway.payment.entity.IdempotencyRecord;
 import az.dev.paymentgateway.payment.entity.Payment;
 import az.dev.paymentgateway.payment.entity.PaymentHistory;
@@ -128,6 +130,25 @@ public class PaymentPersistenceServiceImplTest {
         response.setAmount(1000L);
         response.setCurrency("USD");
         response.setCapturedAt(Instant.now());
+        return response;
+    }
+
+    private IdempotencyRecord createVoidRecord() {
+        IdempotencyRecord record = new IdempotencyRecord(
+                "void-key-001",
+                OperationType.VOID,
+                "void-request-hash"
+        );
+        record.assignProcessingToken(processingToken);
+        return record;
+    }
+
+    private BankVoidResponse createBankVoidResponse() {
+        BankVoidResponse response = new BankVoidResponse();
+        response.setVoidId("void-001");
+        response.setAuthorizationId("auth-001");
+        response.setStatus("voided");
+        response.setVoidedAt(Instant.now());
         return response;
     }
 
@@ -485,4 +506,105 @@ public class PaymentPersistenceServiceImplTest {
                 )
         );
     }
+
+    @Test
+    public void shouldSaveVoidedPaymentSuccessfully() {
+        Long paymentId = 1L;
+        IdempotencyRecord voidRecord = createVoidRecord();
+
+        when(paymentRepository.findByIdWithLock(paymentId))
+                .thenReturn(Optional.of(payment));
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("void-key-001"))
+                .thenReturn(Optional.of(voidRecord));
+
+        when(objectMapper.writeValueAsString(any(VoidPaymentResponse.class))).thenReturn("{}");
+
+        VoidPaymentResponse result = paymentPersistenceService.saveVoidedPayment(
+                paymentId, createBankVoidResponse(), voidRecord, processingToken);
+
+        assertNotNull(result);
+        assertEquals(PaymentStatus.VOIDED, payment.getPaymentStatus());
+        assertEquals("void-001", payment.getVoidId());
+        assertEquals(IdempotencyStatus.COMPLETED, voidRecord.getStatus());
+
+    }
+
+    @Test
+    public void shouldRejectInvalidProcessingTokenWhenSavingVoidedPayment() {
+        Long paymentId = 1L;
+        IdempotencyRecord voidRecord = createVoidRecord();
+
+        when(paymentRepository.findByIdWithLock(paymentId))
+                .thenReturn(Optional.of(payment));
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("void-key-001"))
+                .thenReturn(Optional.of(voidRecord));
+
+        assertThrows(ResponseStatusException.class, () ->
+                paymentPersistenceService.saveVoidedPayment(
+                        paymentId,
+                        createBankVoidResponse(),
+                        voidRecord,
+                        UUID.randomUUID()));
+
+        assertEquals(PaymentStatus.AUTHORIZED, payment.getPaymentStatus());
+    }
+
+    @Test
+    public void shouldThrowWhenPaymentDoesNotExistWhenSavingVoidedPayment() {
+        Long paymentId = 1L;
+
+        when(paymentRepository.findByIdWithLock(paymentId)).thenReturn(Optional.empty());
+
+        assertThrows(NoSuchElementException.class, () ->
+                paymentPersistenceService.saveVoidedPayment(
+                        paymentId,
+                        createBankVoidResponse(),
+                        createVoidRecord(),
+                        processingToken));
+    }
+
+    @Test
+    public void shouldThrowWhenIdempotencyRecordDoesNotExistWhenSavingVoidedPayment() {
+        Long paymentId = 1L;
+        IdempotencyRecord voidRecord = createVoidRecord();
+
+        when(paymentRepository.findByIdWithLock(paymentId)).thenReturn(Optional.of(payment));
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("void-key-001")).thenReturn(Optional.empty());
+
+        assertThrows(NoSuchElementException.class, () ->
+                paymentPersistenceService.saveVoidedPayment(
+                        paymentId,
+                        createBankVoidResponse(),
+                        voidRecord,
+                        processingToken));
+
+        assertEquals(PaymentStatus.AUTHORIZED, payment.getPaymentStatus());
+    }
+
+    @Test
+    public void shouldRejectVoidingPaymentThatIsNotAuthorized() {
+        Long paymentId = 1L;
+        IdempotencyRecord voidRecord = createVoidRecord();
+
+        payment.markCaptured("capture-001");
+
+        when(paymentRepository.findByIdWithLock(paymentId)).thenReturn(Optional.of(payment));
+
+        when(idempotencyRecordRepository.findByIdempotencyKeyLock("void-key-001")).thenReturn(Optional.of(voidRecord));
+
+        assertThrows(IllegalStateException.class, () ->
+                paymentPersistenceService.saveVoidedPayment(
+                        paymentId,
+                        createBankVoidResponse(),
+                        voidRecord,
+                        processingToken));
+
+        assertEquals(PaymentStatus.CAPTURED, payment.getPaymentStatus());
+
+    }
+
+
 }
