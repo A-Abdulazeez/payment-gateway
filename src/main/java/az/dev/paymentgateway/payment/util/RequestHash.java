@@ -52,4 +52,19 @@ public class RequestHash {
 
 
     }
+
+    public static String generateHash(Long paymentId) {
+        String value = String.valueOf(paymentId);
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+
+            byte [] hashedBytes = md.digest(value.toString().getBytes(StandardCharsets.UTF_8));
+
+            return HexFormat.of().formatHex(hashedBytes);
+        }
+        catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm not available", e);
+        }
+
+    }
 }

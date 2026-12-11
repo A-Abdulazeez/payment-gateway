@@ -5,6 +5,7 @@ import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.request.CapturePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.VoidPaymentResponse;
 import az.dev.paymentgateway.payment.entity.IdempotencyRecord;
 import az.dev.paymentgateway.payment.entity.Payment;
 import az.dev.paymentgateway.payment.enums.IdempotencyStatus;
@@ -101,6 +102,65 @@ public class PaymentServiceImpl implements PaymentService {
 
         return executeCapture(paymentId, request, idempotencyRecord.getProcessingToken(), idempotencyRecord);
     }
+
+    @Override
+    public VoidPaymentResponse voidPayment(Long paymentId, String idempotencyKey) {
+        String requestHash = RequestHash.generateHash(paymentId);
+        Optional<IdempotencyRecord> idempotencyRecord = idempotencyRecordRepository.findByIdempotencyKey(idempotencyKey);
+
+        if (idempotencyRecord.isPresent()) {
+            return handleExistingVoidRecord(paymentId, idempotencyRecord.get(), requestHash);
+        }
+
+        Payment payment =  paymentRepository.findByIdWithLock(paymentId).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Payment not found"));
+        if (payment.getPaymentStatus() != PaymentStatus.AUTHORIZED) throw new ResponseStatusException(HttpStatus.CONFLICT, "Payment is not authorized");
+
+        IdempotencyRecord newRecord;
+        try {
+            newRecord = idempotencyService.createRecord(
+                    idempotencyKey, OperationType.VOID, requestHash);
+        } catch (DataIntegrityViolationException e) {
+            IdempotencyRecord concurrentRecord =
+                    idempotencyRecordRepository.findByIdempotencyKey(idempotencyKey)
+                            .orElseThrow();
+
+            return handleExistingVoidRecord(paymentId, concurrentRecord, requestHash);
+        }
+
+        return executeVoid(paymentId, newRecord.getProcessingToken(), newRecord);
+    }
+
+    private VoidPaymentResponse handleExistingVoidRecord(Long paymentId, IdempotencyRecord idempotencyRecord, String requestHash) {
+        if (idempotencyRecord.getOperationType() != OperationType.VOID) throw new IllegalArgumentException("Idempotency key belongs to a different operation");
+        if (!requestHash.equals(idempotencyRecord.getRequestHash())) throw new IllegalArgumentException("Idempotency key is being used with a different request");
+
+        if (idempotencyRecord.getStatus() == IdempotencyStatus.COMPLETED) {
+
+            try {
+                return objectMapper.readValue(idempotencyRecord.getResponse(), VoidPaymentResponse.class);
+            }
+            catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        if (idempotencyRecord.getStatus() == IdempotencyStatus.PROCESSING) {
+            RecoveryClaim recoveryClaim = idempotencyService.claimRecovery(idempotencyRecord.getIdempotencyKey());
+            IdempotencyRecord recoveredRecord = recoveryClaim.idempotencyRecord();
+            UUID processingToken = recoveredRecord.getProcessingToken();
+
+            return executeVoid(paymentId, processingToken, recoveredRecord);
+        }
+
+        if  (idempotencyRecord.getStatus() == IdempotencyStatus.FAILED) {
+            IdempotencyRecord restartRecord = idempotencyService.restartFailedRecord(idempotencyRecord.getIdempotencyKey());
+            UUID processingToken = restartRecord.getProcessingToken();
+            return executeVoid(paymentId, processingToken, restartRecord);
+        }
+
+        throw new IllegalStateException("Unsupported idempotency status");
+    }
+
 
     private CapturePaymentResponse handleExistingCaptureRecord(Long paymentId, IdempotencyRecord idempotencyRecord, String requestHash, CapturePaymentRequest capturePaymentRequest) {
         if (idempotencyRecord.getOperationType() != OperationType.CAPTURE) throw new IllegalArgumentException("Idempotency key belongs to a different operation");
@@ -209,5 +269,26 @@ public class PaymentServiceImpl implements PaymentService {
         }
 
         return paymentPersistenceService.saveCapturedPayment(paymentId, bankCaptureResponse, idempotencyRecord, processingToken);
+    }
+
+    private VoidPaymentResponse executeVoid(Long paymentId, UUID processingToken, IdempotencyRecord idempotencyRecord) {
+        Payment payment = paymentRepository.findById(paymentId).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Payment not found"));
+        if (payment.getPaymentStatus() != PaymentStatus.AUTHORIZED)  throw new  ResponseStatusException(HttpStatus.CONFLICT , "Payment is not authorized");
+
+        BankVoidRequest bankVoidRequest = new BankVoidRequest(payment.getAuthorizationId());
+
+        BankVoidResponse bankVoidResponse;
+        try {
+            bankVoidResponse = bankClient.voidPayment(bankVoidRequest, idempotencyRecord.getIdempotencyKey());
+        }
+        catch (HttpClientErrorException exception){
+            idempotencyService.failProcessing(idempotencyRecord.getIdempotencyKey(), processingToken);
+            throw exception;
+        }
+
+        catch (HttpServerErrorException | ResourceAccessException exception) {
+            throw exception;
+        }
+        return paymentPersistenceService.saveVoidedPayment(paymentId, bankVoidResponse, idempotencyRecord, processingToken);
     }
 }

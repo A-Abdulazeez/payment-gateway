@@ -4,9 +4,11 @@ import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.request.CapturePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.VoidPaymentResponse;
 
 public interface PaymentService {
 
     AuthorizePaymentResponse authorizePayment(AuthorizePaymentRequest request);
     CapturePaymentResponse capturePayment(Long paymentId, CapturePaymentRequest request, String idempotencyKey);
+    VoidPaymentResponse voidPayment(Long paymentId, String idempotencyKey);
 }
