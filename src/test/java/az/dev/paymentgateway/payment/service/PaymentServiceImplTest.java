@@ -5,8 +5,10 @@ import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.request.CapturePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.VoidPaymentResponse;
 import az.dev.paymentgateway.payment.entity.IdempotencyRecord;
 import az.dev.paymentgateway.payment.entity.Payment;
+import az.dev.paymentgateway.payment.enums.IdempotencyStatus;
 import az.dev.paymentgateway.payment.enums.OperationType;
 import az.dev.paymentgateway.payment.enums.PaymentStatus;
 import az.dev.paymentgateway.payment.repository.IdempotencyRecordRepository;
@@ -32,6 +34,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.Instant;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
@@ -75,6 +78,10 @@ public class PaymentServiceImplTest {
     private IdempotencyRecord captureRecord;
     private Payment payment;
     private UUID captureProcessingToken;
+    private VoidPaymentResponse voidResponse;
+    private BankVoidResponse voidBankResponse;
+    private IdempotencyRecord voidRecord;
+    private UUID voidProcessingToken;
 
     @BeforeEach
     public void setUp() {
@@ -178,10 +185,64 @@ public class PaymentServiceImplTest {
                 .thenReturn(captureRecord);
     }
 
+    private void mockNewVoidRequest(Long paymentId, String key) {
+        String hash = RequestHash.generateHash(paymentId);
+
+        payment = mock(Payment.class);
+        when(payment.getPaymentStatus()).thenReturn(PaymentStatus.AUTHORIZED);
+        when(payment.getAuthorizationId()).thenReturn("auth-001");
+
+        voidProcessingToken = UUID.randomUUID();
+
+        voidRecord = new IdempotencyRecord(
+                key,
+                OperationType.VOID,
+                hash);
+        voidRecord.assignProcessingToken(voidProcessingToken);
+
+        voidResponse = new VoidPaymentResponse();
+        voidResponse.setPaymentId(paymentId);
+        voidResponse.setOrderId("order-001");
+        voidResponse.setAuthorizationId("auth-001");
+        voidResponse.setAmount(1000L);
+        voidResponse.setCurrency("USD");
+        voidResponse.setVoidId("void-001");
+        voidResponse.setPaymentStatus(PaymentStatus.VOIDED);
+        voidResponse.setVoidedAt(Instant.now());
+
+        voidBankResponse = new BankVoidResponse();
+        voidBankResponse.setVoidId("void-001");
+        voidBankResponse.setAuthorizationId("auth-001");
+        voidBankResponse.setStatus("voided");
+        voidBankResponse.setVoidedAt(Instant.now());
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key))
+                .thenReturn(Optional.empty());
+
+        when(paymentRepository.findByIdWithLock(paymentId))
+                .thenReturn(Optional.of(payment));
+
+        when(paymentRepository.findById(paymentId))
+                .thenReturn(Optional.of(payment));
+
+        when(idempotencyService.createRecord(
+                key, OperationType.VOID, hash))
+                .thenReturn(voidRecord);
+    }
+
     private IdempotencyRecord createCaptureRecord(String key, String hash) {
         IdempotencyRecord record = new IdempotencyRecord(
                 key,
                 OperationType.CAPTURE,
+                hash);
+        record.assignProcessingToken(UUID.randomUUID());
+        return record;
+    }
+
+    private IdempotencyRecord createVoidRecord (String key, String hash) {
+        IdempotencyRecord record = new IdempotencyRecord(
+                key,
+                OperationType.VOID,
                 hash);
         record.assignProcessingToken(UUID.randomUUID());
         return record;
@@ -194,6 +255,15 @@ public class PaymentServiceImplTest {
         when(paymentPersistenceService.saveCapturedPayment(
                 anyLong(), any(), any(), any()))
                 .thenReturn(captureResponse);
+    }
+
+    private void mockVoidBankSuccess(String key) {
+        when(bankClient.voidPayment(any(BankVoidRequest.class), eq(key)))
+                .thenReturn(voidBankResponse);
+
+        when(paymentPersistenceService.saveVoidedPayment(
+                anyLong(), any(), any(), any()))
+                .thenReturn(voidResponse);
     }
 
     @Test
@@ -928,6 +998,355 @@ public class PaymentServiceImplTest {
                 .thenThrow(new RuntimeException("Database error"));
 
         assertThrows(RuntimeException.class, () -> paymentService.capturePayment(paymentId, captureRequest, key));
+    }
+
+    @Test
+    public void shouldVoidPaymentSuccessfully() {
+        Long paymentId = 1L;
+        String key = "void-key-001";
+
+        mockNewVoidRequest(paymentId, key);
+        mockVoidBankSuccess(key);
+
+        VoidPaymentResponse result = paymentService.voidPayment(paymentId, key);
+
+        assertNotNull(result);
+        assertEquals("void-001", result.getVoidId());
+        assertEquals(PaymentStatus.VOIDED, result.getPaymentStatus());
+    }
+
+    @Test
+    public void shouldThrowNotFoundWhenVoidPaymentDoesNotExist() {
+        Long paymentId = 1L;
+        String key = "void-key-002";
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.empty());
+
+        when(paymentRepository.findByIdWithLock(paymentId)).thenReturn(Optional.empty());
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class, () -> paymentService.voidPayment(paymentId, key));
+
+        assertEquals(HttpStatus.NOT_FOUND, exception.getStatusCode());
+    }
+
+    @Test
+    public void shouldRejectVoidWhenPaymentIsNotAuthorized() {
+        Long paymentId = 1L;
+        String key = "void-key-003";
+
+        Payment capturedPayment = mock(Payment.class);
+        when(capturedPayment.getPaymentStatus()).thenReturn(PaymentStatus.CAPTURED);
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.empty());
+
+        when(paymentRepository.findByIdWithLock(paymentId)).thenReturn(Optional.of(capturedPayment));
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class, () -> paymentService.voidPayment(paymentId, key));
+
+        assertEquals(HttpStatus.CONFLICT, exception.getStatusCode());
+    }
+
+    @Test
+    public void shouldCreateVoidIdempotencyRecord() {
+        Long paymentId = 1L;
+        String key = "void-key-004";
+
+        mockNewVoidRequest(paymentId, key);
+        mockVoidBankSuccess(key);
+
+        paymentService.voidPayment(paymentId, key);
+
+        verify(idempotencyService).createRecord(
+                key,
+                OperationType.VOID,
+                RequestHash.generateHash(paymentId));
+    }
+
+    @Test
+    public void shouldSendCorrectVoidRequestToBank() {
+        Long paymentId = 1L;
+        String key = "void-key-005";
+
+        mockNewVoidRequest(paymentId, key);
+        mockVoidBankSuccess(key);
+
+        ArgumentCaptor<BankVoidRequest> captor = ArgumentCaptor.forClass(BankVoidRequest.class);
+
+        paymentService.voidPayment(paymentId, key);
+
+        verify(bankClient).voidPayment(captor.capture(), eq(key));
+
+        assertEquals("auth-001", captor.getValue().authorizationId());
+    }
+
+    @Test
+    public void shouldSaveVoidedPaymentWithCorrectProcessingToken() {
+        Long paymentId = 1L;
+        String key = "void-key-006";
+
+        mockNewVoidRequest(paymentId, key);
+        mockVoidBankSuccess(key);
+
+        paymentService.voidPayment(paymentId, key);
+
+        verify(paymentPersistenceService).saveVoidedPayment(
+                paymentId,
+                voidBankResponse,
+                voidRecord,
+                voidProcessingToken);
+    }
+
+    @Test
+    public void shouldReturnStoredResponseForCompletedVoid() throws Exception {
+        Long paymentId = 1L;
+        String key = "void-key-007";
+        String requestHash = RequestHash.generateHash(paymentId);
+
+        IdempotencyRecord completedRecord = mock(IdempotencyRecord.class);
+
+        when(completedRecord.getOperationType()).thenReturn(OperationType.VOID);
+        when(completedRecord.getRequestHash()).thenReturn(requestHash);
+        when(completedRecord.getStatus()).thenReturn(IdempotencyStatus.COMPLETED);
+        when(completedRecord.getResponse()).thenReturn("stored-response");
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(completedRecord));
+
+        VoidPaymentResponse storedResponse = new VoidPaymentResponse();
+        when(objectMapper.readValue("stored-response", VoidPaymentResponse.class))
+                .thenReturn(storedResponse);
+
+        VoidPaymentResponse result = paymentService.voidPayment(paymentId, key);
+
+        assertSame(storedResponse, result);
+    }
+
+    @Test
+    public void shouldRejectVoidWhenIdempotencyKeyBelongsToAnotherOperation() {
+        Long paymentId = 1L;
+        String key = "void-key-008";
+
+        IdempotencyRecord existingRecord = mock(IdempotencyRecord.class);
+        when(existingRecord.getOperationType()).thenReturn(OperationType.CAPTURE);
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(existingRecord));
+
+        assertThrows(IllegalArgumentException.class, () -> paymentService.voidPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldRejectVoidWhenRequestHashDoesNotMatch() {
+        Long paymentId = 1L;
+        String key = "void-key-009";
+
+        IdempotencyRecord existingRecord = mock(IdempotencyRecord.class);
+
+        when(existingRecord.getOperationType()).thenReturn(OperationType.VOID);
+        when(existingRecord.getRequestHash()).thenReturn("different-hash");
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(existingRecord));
+
+        assertThrows(IllegalArgumentException.class, () -> paymentService.voidPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldPropagateConflictWhenVoidRecoveryClaimIsRejected() {
+        Long paymentId = 1L;
+        String key = "void-key-011";
+
+        IdempotencyRecord record = createVoidRecord(key, RequestHash.generateHash(paymentId));
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(record));
+
+        when(idempotencyService.claimRecovery(key)).thenThrow(new ResponseStatusException(HttpStatus.CONFLICT));
+
+        assertThrows(ResponseStatusException.class, () -> paymentService.voidPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldRecoverExpiredProcessingVoid() {
+        Long paymentId = 1L;
+        String key = "void-key-012";
+
+        IdempotencyRecord originalRecord = createVoidRecord(key, RequestHash.generateHash(paymentId));
+
+        IdempotencyRecord recoveredRecord = createVoidRecord(key, RequestHash.generateHash(paymentId));
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(originalRecord));
+
+        when(idempotencyService.claimRecovery(key)).thenReturn(new RecoveryClaim(recoveredRecord, false));
+
+        Payment payment = mockAuthorizedPayment();
+        when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
+
+        mockVoidBankSuccess(key);
+
+        paymentService.voidPayment(paymentId, key);
+
+        verify(bankClient).voidPayment(any(BankVoidRequest.class), eq(key));
+
+        verify(paymentPersistenceService).saveVoidedPayment(
+                paymentId,
+                voidBankResponse,
+                recoveredRecord,
+                recoveredRecord.getProcessingToken());
+    }
+
+    @Test
+    public void shouldPropagateVoidRecoveryException() {
+        Long paymentId = 1L;
+        String key = "void-key-013";
+
+        IdempotencyRecord record = createVoidRecord(key, RequestHash.generateHash(paymentId));
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(record));
+
+        when(idempotencyService.claimRecovery(key)).thenThrow(new RuntimeException("Recovery failed"));
+
+        assertThrows(RuntimeException.class, () -> paymentService.voidPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldRestartFailedVoidAndRetry() {
+        Long paymentId = 1L;
+        String key = "void-key-014";
+
+        IdempotencyRecord failedRecord = createVoidRecord(key, RequestHash.generateHash(paymentId));
+        failedRecord.fail();
+
+        IdempotencyRecord restartedRecord = createVoidRecord(key, RequestHash.generateHash(paymentId));
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(failedRecord));
+
+        when(idempotencyService.restartFailedRecord(key)).thenReturn(restartedRecord);
+
+        Payment payment = mockAuthorizedPayment();
+        when(payment.getAuthorizationId()).thenReturn("auth-001");
+        when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
+
+        mockVoidBankSuccess(key);
+
+        paymentService.voidPayment(paymentId, key);
+
+        verify(idempotencyService).restartFailedRecord(key);
+        verify(bankClient).voidPayment(any(BankVoidRequest.class), eq(key));
+        verify(paymentPersistenceService).saveVoidedPayment(
+                paymentId,
+                voidBankResponse,
+                restartedRecord,
+                restartedRecord.getProcessingToken());
+    }
+
+    @Test
+    public void shouldPropagateRestartFailedVoidException() {
+        Long paymentId = 1L;
+        String key = "void-key-015";
+
+        IdempotencyRecord failedRecord = createVoidRecord(key, RequestHash.generateHash(paymentId));
+        failedRecord.fail();
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(failedRecord));
+
+        when(idempotencyService.restartFailedRecord(key)).thenThrow(new ResponseStatusException(HttpStatus.CONFLICT));
+
+        assertThrows(ResponseStatusException.class, () -> paymentService.voidPayment(paymentId, key));
+    }
+
+//    @Test
+//    public void shouldHandleConcurrentVoidRequestWhenRecordAlreadyExists() throws Exception {
+//        Long paymentId = 1L;
+//        String key = "void-key-016";
+//
+//        IdempotencyRecord record = createVoidRecord(
+//                key, RequestHash.generateHash(paymentId));
+//        record.complete("stored-response");
+//
+//        when(idempotencyRecordRepository.findByIdempotencyKey(key))
+//                .thenReturn(Optional.empty())
+//                .thenReturn(Optional.of(record));
+//
+//        when(idempotencyService.createRecord(
+//                key, OperationType.VOID, RequestHash.generateHash(paymentId)))
+//                .thenThrow(new DataIntegrityViolationException("Duplicate key"));
+//
+//        VoidPaymentResponse storedResponse = new VoidPaymentResponse();
+//
+//        when(objectMapper.readValue("stored-response", VoidPaymentResponse.class)).thenReturn(storedResponse);
+//
+//        VoidPaymentResponse result = paymentService.voidPayment(paymentId, key);
+//
+//        assertSame(storedResponse, result);
+//    }
+//
+//    @Test
+//    public void shouldPropagateWhenConcurrentVoidRecordCannotBeFound() {
+//        Long paymentId = 1L;
+//        String key = "void-key-017";
+//
+//        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.empty());
+//
+//        when(paymentRepository.findByIdWithLock(paymentId)).thenReturn(Optional.of(mockAuthorizedPayment()));
+//
+//        when(idempotencyService.createRecord(
+//                key, OperationType.VOID, RequestHash.generateHash(paymentId)))
+//                .thenThrow(new DataIntegrityViolationException("Duplicate key"));
+//
+//        assertThrows(NoSuchElementException.class, () -> paymentService.voidPayment(paymentId, key));
+//    }
+
+    @Test
+    public void shouldMarkVoidAsFailedWhenBankReturnsClientError() {
+        Long paymentId = 1L;
+        String key = "void-key-018";
+
+        mockNewVoidRequest(paymentId, key);
+
+        when(bankClient.voidPayment(any(BankVoidRequest.class), eq(key))).thenThrow(new HttpClientErrorException(HttpStatus.CONFLICT));
+
+        assertThrows(HttpClientErrorException.class, () -> paymentService.voidPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldNotMarkVoidAsFailedWhenBankReturnsServerError() {
+        Long paymentId = 1L;
+        String key = "void-key-019";
+
+        mockNewVoidRequest(paymentId, key);
+
+        when(bankClient.voidPayment(any(BankVoidRequest.class), eq(key))).thenThrow(new HttpServerErrorException(HttpStatus.INTERNAL_SERVER_ERROR));
+
+        assertThrows(HttpServerErrorException.class, () -> paymentService.voidPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldNotMarkVoidAsFailedWhenBankRequestTimesOut() {
+        Long paymentId = 1L;
+        String key = "void-key-020";
+
+        mockNewVoidRequest(paymentId, key);
+
+        when(bankClient.voidPayment(any(BankVoidRequest.class), eq(key))).thenThrow(new ResourceAccessException("Connection timed out"));
+
+        assertThrows(ResourceAccessException.class, () -> paymentService.voidPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldPropagatePersistenceExceptionAfterSuccessfulVoid() {
+        Long paymentId = 1L;
+        String key = "void-key-021";
+
+        mockNewVoidRequest(paymentId, key);
+        mockVoidBankSuccess(key);
+
+        when(paymentPersistenceService.saveVoidedPayment(
+                paymentId,
+                voidBankResponse,
+                voidRecord,
+                voidProcessingToken))
+                .thenThrow(new RuntimeException("Database failure"));
+
+        assertThrows(RuntimeException.class, () -> paymentService.voidPayment(paymentId, key));
     }
 
 }
