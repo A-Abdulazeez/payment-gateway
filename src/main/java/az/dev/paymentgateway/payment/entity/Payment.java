@@ -73,6 +73,11 @@ public class Payment {
     @Setter
     private String captureId;
 
+    @Column
+    @Getter
+    @Setter
+    private String voidId;
+
     @Column(nullable = false, updatable = false)
     @Getter
     private Instant createdAt;
@@ -103,6 +108,15 @@ public class Payment {
         }
         this.captureId = captureId;
         this.paymentStatus = PaymentStatus.CAPTURED;
+    }
+
+    public void markVoided(String voidId) {
+        if (this.paymentStatus != PaymentStatus.AUTHORIZED) {
+            throw new IllegalStateException("Payment status is not AUTHORIZED");
+        }
+
+        this.voidId = voidId;
+        this.paymentStatus = PaymentStatus.VOIDED;
     }
 
 
