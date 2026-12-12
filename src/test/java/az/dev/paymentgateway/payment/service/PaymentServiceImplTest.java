@@ -5,6 +5,7 @@ import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.request.CapturePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.RefundPaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.VoidPaymentResponse;
 import az.dev.paymentgateway.payment.entity.IdempotencyRecord;
 import az.dev.paymentgateway.payment.entity.Payment;
@@ -82,6 +83,10 @@ public class PaymentServiceImplTest {
     private BankVoidResponse voidBankResponse;
     private IdempotencyRecord voidRecord;
     private UUID voidProcessingToken;
+    private RefundPaymentResponse refundResponse;
+    private BankRefundResponse refundBankResponse;
+    private IdempotencyRecord refundRecord;
+    private UUID refundProcessingToken;
 
     @BeforeEach
     public void setUp() {
@@ -230,6 +235,48 @@ public class PaymentServiceImplTest {
                 .thenReturn(voidRecord);
     }
 
+    private void mockNewRefundRequest(Long paymentId, String key) {
+        String hash = RequestHash.generateHash(paymentId);
+
+        payment = mock(Payment.class);
+        when(payment.getPaymentStatus()).thenReturn(PaymentStatus.CAPTURED);
+        when(payment.getAmount()).thenReturn(1000L);
+        when(payment.getCaptureId()).thenReturn("capture-001");
+
+        refundProcessingToken = UUID.randomUUID();
+
+        refundRecord = new IdempotencyRecord(key, OperationType.REFUND, hash);
+        refundRecord.assignProcessingToken(refundProcessingToken);
+
+        refundBankResponse = new BankRefundResponse();
+        refundBankResponse.setRefundId("refund-001");
+        refundBankResponse.setCaptureId("capture-001");
+        refundBankResponse.setStatus("refunded");
+        refundBankResponse.setAmount(1000L);
+        refundBankResponse.setCurrency("USD");
+
+        refundResponse = new RefundPaymentResponse();
+        refundResponse.setPaymentId(paymentId);
+        refundResponse.setOrderId("order-001");
+        refundResponse.setCaptureId("capture-001");
+        refundResponse.setAmount(1000L);
+        refundResponse.setCurrency("USD");
+        refundResponse.setRefundId("refund-001");
+        refundResponse.setPaymentStatus(PaymentStatus.REFUNDED);
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key))
+                .thenReturn(Optional.empty());
+
+        when(paymentRepository.findByIdWithLock(paymentId))
+                .thenReturn(Optional.of(payment));
+
+        when(paymentRepository.findById(paymentId))
+                .thenReturn(Optional.of(payment));
+
+        when(idempotencyService.createRecord(key, OperationType.REFUND, hash))
+                .thenReturn(refundRecord);
+    }
+
     private IdempotencyRecord createCaptureRecord(String key, String hash) {
         IdempotencyRecord record = new IdempotencyRecord(
                 key,
@@ -264,6 +311,15 @@ public class PaymentServiceImplTest {
         when(paymentPersistenceService.saveVoidedPayment(
                 anyLong(), any(), any(), any()))
                 .thenReturn(voidResponse);
+    }
+
+    private void mockRefundBankSuccess(Long paymentId, String key) {
+        when(bankClient.refund(any(BankRefundRequest.class), eq(key)))
+                .thenReturn(refundBankResponse);
+
+        when(paymentPersistenceService.saveRefundedPayment(
+                eq(paymentId), eq(refundBankResponse), eq(refundRecord), eq(refundProcessingToken)))
+                .thenReturn(refundResponse);
     }
 
     @Test
@@ -1347,6 +1403,381 @@ public class PaymentServiceImplTest {
                 .thenThrow(new RuntimeException("Database failure"));
 
         assertThrows(RuntimeException.class, () -> paymentService.voidPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldRefundPaymentSuccessfully() {
+        Long paymentId = 1L;
+        String key = "refund-key-001";
+
+        mockNewRefundRequest(paymentId, key);
+        mockRefundBankSuccess(paymentId, key);
+
+        RefundPaymentResponse result = paymentService.refundPayment(paymentId, key);
+
+        assertNotNull(result);
+        assertEquals("refund-001", result.getRefundId());
+        assertEquals(PaymentStatus.REFUNDED, result.getPaymentStatus());
+    }
+
+    @Test
+    public void shouldThrowNotFoundWhenRefundPaymentDoesNotExist() {
+        Long paymentId = 1L;
+        String key = "refund-key-002";
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key))
+                .thenReturn(Optional.empty());
+
+        when(paymentRepository.findByIdWithLock(paymentId))
+                .thenReturn(Optional.empty());
+
+        assertThrows(ResponseStatusException.class, () -> paymentService.refundPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldRejectRefundWhenPaymentIsNotCaptured() {
+        Long paymentId = 1L;
+        String key = "refund-key-003";
+
+        Payment authorizedPayment = mock(Payment.class);
+        when(authorizedPayment.getPaymentStatus()).thenReturn(PaymentStatus.AUTHORIZED);
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key))
+                .thenReturn(Optional.empty());
+
+        when(paymentRepository.findByIdWithLock(paymentId))
+                .thenReturn(Optional.of(authorizedPayment));
+
+        ResponseStatusException exception = assertThrows(ResponseStatusException.class, () -> paymentService.refundPayment(paymentId, key));
+
+        assertEquals(HttpStatus.CONFLICT, exception.getStatusCode());
+    }
+
+    @Test
+    public void shouldCreateRefundIdempotencyRecord() {
+        Long paymentId = 1L;
+        String key = "refund-key-004";
+
+        mockNewRefundRequest(paymentId, key);
+        mockRefundBankSuccess(paymentId, key);
+
+        paymentService.refundPayment(paymentId, key);
+
+        verify(idempotencyService).createRecord(
+                key,
+                OperationType.REFUND,
+                RequestHash.generateHash(paymentId));
+    }
+
+    @Test
+    public void shouldSendCorrectRefundRequestToBank() {
+        Long paymentId = 1L;
+        String key = "refund-key-005";
+
+        mockNewRefundRequest(paymentId, key);
+        mockRefundBankSuccess(paymentId, key);
+
+        ArgumentCaptor<BankRefundRequest> captor = ArgumentCaptor.forClass(BankRefundRequest.class);
+
+        paymentService.refundPayment(paymentId, key);
+
+        verify(bankClient).refund(captor.capture(), eq(key));
+
+        assertEquals("capture-001", captor.getValue().getCaptureId());
+        assertEquals(1000L, captor.getValue().getAmount());
+    }
+
+    @Test
+    public void shouldSaveRefundedPaymentWithCorrectProcessingToken() {
+        Long paymentId = 1L;
+        String key = "refund-key-006";
+
+        mockNewRefundRequest(paymentId, key);
+        mockRefundBankSuccess(paymentId, key);
+
+        paymentService.refundPayment(paymentId, key);
+
+        verify(paymentPersistenceService).saveRefundedPayment(
+                paymentId,
+                refundBankResponse,
+                refundRecord,
+                refundProcessingToken);
+    }
+
+    @Test
+    public void shouldReturnStoredResponseForCompletedRefund() throws Exception {
+        Long paymentId = 1L;
+        String key = "refund-key-007";
+        String hash = RequestHash.generateHash(paymentId);
+
+        refundRecord = new IdempotencyRecord(key, OperationType.REFUND, hash);
+        refundRecord.complete("{\"refundId\":\"refund-001\"}");
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(refundRecord));
+        when(objectMapper.readValue(anyString(), eq(RefundPaymentResponse.class))).thenReturn(refundResponse);
+
+        RefundPaymentResponse response = paymentService.refundPayment(paymentId, key);
+
+        assertEquals(refundResponse, response);
+    }
+
+    @Test
+    public void shouldRejectRefundWhenIdempotencyKeyBelongsToAnotherOperation() {
+        Long paymentId = 1L;
+        String key = "refund-key-008";
+
+        IdempotencyRecord record = new IdempotencyRecord(key, OperationType.CAPTURE, RequestHash.generateHash(paymentId));
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(record));
+
+        assertThrows(IllegalArgumentException.class, () -> paymentService.refundPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldRejectRefundWhenRequestHashDoesNotMatch() {
+        Long paymentId = 1L;
+        String key = "refund-key-009";
+
+        IdempotencyRecord record = new IdempotencyRecord(key, OperationType.REFUND, "different-hash");
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(record));
+
+        assertThrows(IllegalArgumentException.class, () -> paymentService.refundPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldPropagateConflictWhenRefundRecoveryClaimIsRejected() {
+        Long paymentId = 1L;
+        String key = "refund-key-011";
+        String hash = RequestHash.generateHash(paymentId);
+
+        IdempotencyRecord record = new IdempotencyRecord(key, OperationType.REFUND, hash);
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(record));
+        when(idempotencyService.claimRecovery(key)).thenThrow(new ResponseStatusException(HttpStatus.CONFLICT));
+
+        assertThrows(ResponseStatusException.class, () -> paymentService.refundPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldRecoverExpiredProcessingRefund() {
+        Long paymentId = 1L;
+        String key = "refund-key-012";
+        String hash = RequestHash.generateHash(paymentId);
+
+        IdempotencyRecord originalRecord = new IdempotencyRecord(key, OperationType.REFUND, hash);
+
+        UUID newToken = UUID.randomUUID();
+        IdempotencyRecord recoveredRecord = new IdempotencyRecord(key, OperationType.REFUND, hash);
+        recoveredRecord.assignProcessingToken(newToken);
+
+        payment = mock(Payment.class);
+        when(payment.getPaymentStatus()).thenReturn(PaymentStatus.CAPTURED);
+        when(payment.getAmount()).thenReturn(1000L);
+        when(payment.getCaptureId()).thenReturn("capture-001");
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(originalRecord));
+        when(idempotencyService.claimRecovery(key)).thenReturn(new RecoveryClaim(recoveredRecord, true));
+        when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
+        when(bankClient.refund(any(BankRefundRequest.class), eq(key))).thenReturn(refundBankResponse);
+
+        when(paymentPersistenceService.saveRefundedPayment(paymentId, refundBankResponse, recoveredRecord, newToken))
+                .thenReturn(refundResponse);
+
+        RefundPaymentResponse response = paymentService.refundPayment(paymentId, key);
+
+        assertEquals(refundResponse, response);
+    }
+
+    @Test
+    public void shouldPropagateRefundRecoveryException() {
+        Long paymentId = 1L;
+        String key = "refund-key-013";
+        String hash = RequestHash.generateHash(paymentId);
+
+        IdempotencyRecord record = new IdempotencyRecord(key, OperationType.REFUND, hash);
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(record));
+        when(idempotencyService.claimRecovery(key)).thenThrow(new IllegalStateException("Recovery failed"));
+
+        assertThrows(IllegalStateException.class, () -> paymentService.refundPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldRestartFailedRefundAndRetry() {
+        Long paymentId = 1L;
+        String key = "refund-key-014";
+        String hash = RequestHash.generateHash(paymentId);
+
+        IdempotencyRecord failedRecord = new IdempotencyRecord(key, OperationType.REFUND, hash);
+        failedRecord.fail();
+
+        UUID newToken = UUID.randomUUID();
+        IdempotencyRecord restartedRecord = new IdempotencyRecord(key, OperationType.REFUND, hash);
+        restartedRecord.assignProcessingToken(newToken);
+
+        payment = mock(Payment.class);
+        when(payment.getPaymentStatus()).thenReturn(PaymentStatus.CAPTURED);
+        when(payment.getAmount()).thenReturn(1000L);
+        when(payment.getCaptureId()).thenReturn("capture-001");
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(failedRecord));
+        when(idempotencyService.restartFailedRecord(key)).thenReturn(restartedRecord);
+        when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
+        when(bankClient.refund(any(BankRefundRequest.class), eq(key))).thenReturn(refundBankResponse);
+        when(paymentPersistenceService.saveRefundedPayment(paymentId, refundBankResponse, restartedRecord, newToken))
+                .thenReturn(refundResponse);
+
+        RefundPaymentResponse response = paymentService.refundPayment(paymentId, key);
+
+        assertEquals(refundResponse, response);
+    }
+
+    @Test
+    public void shouldPropagateRestartFailedRefundException() {
+        Long paymentId = 1L;
+        String key = "refund-key-015";
+        String hash = RequestHash.generateHash(paymentId);
+
+        IdempotencyRecord failedRecord = new IdempotencyRecord(key, OperationType.REFUND, hash);
+        failedRecord.fail();
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(failedRecord));
+        when(idempotencyService.restartFailedRecord(key)).thenThrow(new IllegalStateException("Restart failed"));
+
+        assertThrows(IllegalStateException.class, () -> paymentService.refundPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldUseNewProcessingTokenWhenRetryingFailedRefund() {
+        Long paymentId = 1L;
+        String key = "refund-key-016";
+        String hash = RequestHash.generateHash(paymentId);
+
+        IdempotencyRecord failedRecord = new IdempotencyRecord(key, OperationType.REFUND, hash);
+        failedRecord.fail();
+
+        UUID newToken = UUID.randomUUID();
+        IdempotencyRecord restartedRecord = new IdempotencyRecord(key, OperationType.REFUND, hash);
+        restartedRecord.assignProcessingToken(newToken);
+
+        payment = mock(Payment.class);
+        when(payment.getPaymentStatus()).thenReturn(PaymentStatus.CAPTURED);
+        when(payment.getAmount()).thenReturn(1000L);
+        when(payment.getCaptureId()).thenReturn("capture-001");
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.of(failedRecord));
+        when(idempotencyService.restartFailedRecord(key)).thenReturn(restartedRecord);
+        when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
+        when(bankClient.refund(any(BankRefundRequest.class), eq(key))).thenReturn(refundBankResponse);
+        when(paymentPersistenceService.saveRefundedPayment(paymentId, refundBankResponse, restartedRecord, newToken))
+                .thenReturn(refundResponse);
+
+        paymentService.refundPayment(paymentId, key);
+
+        verify(paymentPersistenceService).saveRefundedPayment(paymentId, refundBankResponse, restartedRecord, newToken);
+    }
+
+    @Test
+    public void shouldHandleConcurrentRefundRequestWhenRecordAlreadyExists() throws Exception {
+        Long paymentId = 1L;
+        String key = "refund-key-017";
+        String hash = RequestHash.generateHash(paymentId);
+
+        refundRecord = new IdempotencyRecord(key, OperationType.REFUND, hash);
+
+        payment = mock(Payment.class);
+
+        when(payment.getPaymentStatus()).thenReturn(PaymentStatus.CAPTURED);
+
+        when(paymentRepository.findByIdWithLock(paymentId)).thenReturn(Optional.of(payment));
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(refundRecord));
+        when(idempotencyService.createRecord(key, OperationType.REFUND, hash)).thenThrow(new DataIntegrityViolationException("Duplicate key"));
+        when(objectMapper.readValue(anyString(), eq(RefundPaymentResponse.class))).thenReturn(refundResponse);
+
+        refundRecord.complete("{\"refundId\":\"refund-001\"}");
+
+        RefundPaymentResponse response = paymentService.refundPayment(paymentId, key);
+
+        assertEquals(refundResponse, response);
+    }
+
+    @Test
+    public void shouldPropagateWhenConcurrentRefundRecordCannotBeFound() {
+        Long paymentId = 1L;
+        String key = "refund-key-018";
+        String hash = RequestHash.generateHash(paymentId);
+
+        Payment payment = mock(Payment.class);
+
+        when(payment.getPaymentStatus()).thenReturn(PaymentStatus.CAPTURED);
+
+        when(paymentRepository.findByIdWithLock(paymentId)).thenReturn(Optional.of(payment));
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.empty());
+        when(idempotencyService.createRecord(key, OperationType.REFUND, hash)).thenThrow(new DataIntegrityViolationException("Duplicate key"));
+
+        assertThrows(NoSuchElementException.class, () -> paymentService.refundPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldMarkRefundAsFailedWhenBankReturnsClientError() {
+        Long paymentId = 1L;
+        String key = "refund-key-019";
+
+        mockNewRefundRequest(paymentId, key);
+
+        when(bankClient.refund(any(BankRefundRequest.class), eq(key))).thenThrow(clientError(HttpStatus.BAD_REQUEST));
+
+        assertThrows(HttpClientErrorException.class, () -> paymentService.refundPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldNotMarkRefundAsFailedWhenBankReturnsServerError() {
+        Long paymentId = 1L;
+        String key = "refund-key-020";
+
+        mockNewRefundRequest(paymentId, key);
+
+        when(bankClient.refund(any(BankRefundRequest.class), eq(key))).thenThrow(serverError(HttpStatus.INTERNAL_SERVER_ERROR));
+
+        assertThrows(HttpServerErrorException.class, () -> paymentService.refundPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldNotMarkRefundAsFailedWhenBankRequestTimesOut() {
+        Long paymentId = 1L;
+        String key = "refund-key-021";
+
+        mockNewRefundRequest(paymentId, key);
+
+        when(bankClient.refund(any(BankRefundRequest.class), eq(key))).thenThrow(new ResourceAccessException("Connection timed out"));
+
+        assertThrows(ResourceAccessException.class, () -> paymentService.refundPayment(paymentId, key));
+    }
+
+    @Test
+    public void shouldPropagateRefundPersistenceExceptionAfterSuccessfulBankRefund() {
+        Long paymentId = 1L;
+        String key = "refund-key-022";
+
+        mockNewRefundRequest(paymentId, key);
+
+        when(bankClient.refund(any(BankRefundRequest.class), eq(key))).thenReturn(refundBankResponse);
+
+        when(paymentPersistenceService.saveRefundedPayment(
+                eq(paymentId),
+                eq(refundBankResponse),
+                eq(refundRecord),
+                eq(refundProcessingToken)))
+                .thenThrow(new RuntimeException("Database error"));
+
+        assertThrows(RuntimeException.class, () -> paymentService.refundPayment(paymentId, key));
     }
 
 }
