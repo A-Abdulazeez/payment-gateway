@@ -4,9 +4,9 @@
 
 This document records the important engineering decisions made during the development of the payment gateway, the reasoning behind them, and the trade-offs introduced by each decision.
 
-The current implementation focuses on payment authorization, idempotency, safe retry handling, failure recovery, and consistent local persistence.
+The current implementation supports payment authorization, capture, void, and refund. It focuses on reliable payment processing, idempotency, safe retry handling, failure recovery, and consistent local persistence.
 
-The goal was to understand and implement the problems that arise when a payment gateway communicates with an external banking service, especially when requests fail or responses are lost.
+The goal is to understand and implement the problems that arise when a payment gateway communicates with an external banking service, especially when requests fail, responses are lost, or multiple requests attempt to process the same payment concurrently.
 
 ---
 
@@ -27,11 +27,11 @@ The current implementation uses USD cents. Supporting other currencies will requ
 
 ## 3. Idempotency Keys
 
-**Decision:** Use a unique idempotency key for each payment authorization request.
+**Decision:** Use a unique idempotency key for each payment operation: authorization, capture, void, and refund.
 
 **Problem:**
 
-A client may retry a request because of a timeout, network interruption, or lost response. Without idempotency, the gateway could send the same authorization request to the bank more than once.
+A client may retry a request because of a timeout, network interruption, or lost response. Without idempotency, the gateway could send the same operation to the bank more than once.
 
 **Implementation:**
 
@@ -43,47 +43,50 @@ An `IdempotencyRecord` stores:
 - Processing token
 - Processing start time
 - Serialized response
-- Associated payment
+- Optional associated Payment
 
 The database enforces uniqueness on the idempotency key.
 
+The relationship between `IdempotencyRecord` and `Payment` is many-to-one and nullable. This allows an authorization record to exist before a Payment is created, while separate capture, void, and refund records can reference the same Payment.
+
 **Behaviour:**
 
-- Same key and same payload: reuse the existing operation.
-- Same key and different payload: reject the request.
+- Same key and same request: reuse the existing operation.
+- Same key and different request: reject the request.
 - COMPLETED: return the stored response.
 - PROCESSING: attempt recovery when eligible.
 - FAILED: restart processing with a new processing token.
 
 **Trade-off:**
 
-This introduces additional database records and application logic. However, it prevents duplicate authorization attempts caused by repeated client requests.
+This introduces additional database records and application logic. However, it prevents duplicate operations caused by repeated client requests and provides a consistent way to handle retries across the payment lifecycle.
 
 ---
 
 ## 4. Request Hashing
 
-**Decision:** Use SHA-256 to generate a hash from relevant request fields.
+**Decision:** Use SHA-256 to generate a hash from the relevant request data and payment identifier.
 
-The fields include:
-- Card number
-- Expiry month
-- Expiry year
-- Amount
-- Order ID
-- Customer ID
+**Implementation:**
+
+The fields used depend on the operation:
+
+- **Authorization:** Card number, expiry month, expiry year, amount, order ID, and customer ID.
+- **Capture:** Payment ID and capture amount.
+- **Void:** Payment ID.
+- **Refund:** Payment ID.
+
+Operations without a request body use the payment ID to generate their request hash.
 
 **Reason:**
 
-An idempotency key should not be reusable with a different payment payload. The request hash allows the gateway to detect changes between repeated requests.
+An idempotency key should not be reusable with a different operation or payload. The request hash allows the gateway to detect changes between repeated requests using the same key.
 
 **Trade-off:**
 
-SHA-256 is an unkeyed hash. For production, HMAC-SHA256 with a securely managed secret would provide stronger protection against offline guessing of predictable request data.
+SHA-256 is an unkeyed hash. For production, HMAC-SHA256 with a securely managed secret could provide additional protection against offline guessing of predictable request data.
 
 The hash is used for request comparison, not encryption.
-
----
 
 ## 5. Processing Tokens
 
@@ -97,10 +100,13 @@ Without ownership validation, the older request could overwrite the result produ
 
 **Implementation:**
 
-- A new processing record receives a UUID token.
+- A new idempotency record receives a UUID processing token.
 - A recovery attempt receives a new token.
 - Persistence operations verify that the supplied token still matches the record.
 - Failure updates also verify processing ownership.
+- Failed records receive a new token when processing is restarted.
+
+These checks are applied across authorization, capture, void, and refund operations.
 
 **Trade-off:**
 
@@ -110,19 +116,22 @@ This adds ownership checks to the persistence and failure-handling logic, but pr
 
 ## 6. Pessimistic Locking
 
-**Decision:** Use pessimistic write locking when accessing idempotency records for critical state transitions.
+**Decision:** Use pessimistic write locking when accessing idempotency records and Payment records during critical operations.
 
 **Implementation:**
 
-The repository uses `PESSIMISTIC_WRITE` through a dedicated query:
+The repositories use dedicated locking queries:
 
-`findByIdempotencyKeyLock`
+- `findByIdempotencyKeyLock`
+- `findByIdWithLock`
+
+These queries use `PESSIMISTIC_WRITE`.
 
 **Reason:**
 
-Two concurrent requests must not independently claim or update the same idempotency record.
+Concurrent requests must not independently claim the same idempotency record or perform conflicting state transitions on the same Payment.
 
-The database lock serializes competing operations on that record.
+The database locks serialize competing operations while the application validates and updates the relevant records.
 
 **Alternative:**
 
@@ -130,7 +139,7 @@ Optimistic locking with a version field could detect conflicting updates when tr
 
 **Trade-off:**
 
-Pessimistic locking provides direct protection during critical updates but can reduce concurrency when multiple requests contend for the same record. Transactions must therefore remain short.
+Pessimistic locking provides direct protection during critical updates but can reduce concurrency when multiple requests contend for the same records. Transactions must therefore remain short.
 
 ---
 
@@ -146,9 +155,17 @@ A bank request may still be executing because of network latency or temporary se
 
 The `isProcessingExpired()` method compares the processing timestamp with the current time and checks whether at least one minute has elapsed.
 
+When an expired record is recovered:
+- The existing processing attempt is considered eligible for recovery.
+- A new processing token is assigned.
+- The processing start time is reset.
+- The recovery path checks whether a Payment is already associated with the record.
+
 **Trade-off:**
 
 One minute is a fixed implementation choice. A production system should make the threshold configurable and align it with external request timeouts and expected bank processing duration.
+
+A timeout does not guarantee that the original bank request has stopped executing. Processing-token ownership checks and bank-side idempotency remain necessary to protect against overlapping attempts.
 
 ---
 
@@ -162,15 +179,15 @@ External HTTP calls can be slow or fail unexpectedly. Holding database transacti
 
 **Implementation:**
 
-The authorization flow communicates with the bank separately from the transactional persistence service.
+The gateway performs the bank authorization, capture, void, or refund request separately from the transactional persistence operation.
 
-After a successful bank response, local persistence is handled in a database transaction.
+After a successful bank response, local persistence is handled in a database transaction. This transaction updates the Payment, creates its PaymentHistory entry, and completes the associated idempotency record.
 
 **Trade-off:**
 
-The gateway and bank do not share a distributed transaction. The bank could successfully authorize a payment while the gateway fails to persist the result.
+The gateway and bank do not share a distributed transaction. The bank could successfully process an operation while the gateway fails to persist the result.
 
-The recovery mechanism addresses this problem.
+The idempotency and recovery mechanisms address this problem.
 
 ---
 
@@ -180,17 +197,18 @@ The recovery mechanism addresses this problem.
 
 **Problem:**
 
-A timeout does not necessarily mean the bank rejected or failed to process the request. The bank may have completed the authorization but the gateway may not have received the response.
+A timeout does not necessarily mean the bank rejected or failed to process the request. The bank may have completed the operation, but the gateway may not have received the response.
 
 **Implementation:**
 
 - `HttpServerErrorException` and `ResourceAccessException` leave the idempotency record in PROCESSING.
 - The gateway does not immediately mark these requests FAILED.
-- Recovery uses the same idempotency key when retrying the bank request.
+- Recovery retries the bank request using the same idempotency key.
+- Client-side HTTP errors are handled separately and mark the idempotency record FAILED.
 
 **Reason:**
 
-Retrying with a different key could cause another authorization.
+Retrying an operation with a different key could cause the bank to execute it more than once.
 
 **Trade-off:**
 
@@ -204,13 +222,13 @@ Some requests can remain PROCESSING until recovery is attempted. This requires a
 
 **Reason:**
 
-Gateway-side idempotency alone is insufficient when the external bank may have already processed a request before a timeout occurs.
+Gateway-side idempotency alone is insufficient when the external bank may have already processed an operation before a timeout occurs.
 
 The bank must also recognize repeated requests.
 
 **Implementation:**
 
-The `BankClient` uses Spring's `RestClient` to communicate with the mock bank and forwards the same idempotency key.
+The `BankClient` uses Spring's `RestClient` to communicate with the mock bank and forwards the same idempotency key for authorization, capture, void, and refund requests.
 
 **Trade-off:**
 
@@ -234,39 +252,45 @@ The `claimRecovery` operation returns a `RecoveryClaim` containing:
 
 **Payment already exists:**
 
-The gateway recovers the existing Payment response instead of calling the bank again.
+The gateway uses the existing Payment to recover the operation's response instead of calling the bank again.
 
 **Payment does not exist:**
 
-The gateway retries the authorization request using the same idempotency key.
+For authorization, the gateway retries the bank request using the same idempotency key.
+
+For capture, void, and refund, the gateway uses the existing Payment to obtain the information required to retry the corresponding bank operation.
 
 **Reason:**
 
-The bank may have completed the authorization while the gateway failed during local persistence. Checking for an existing Payment helps distinguish this situation from one where the authorization still needs to be retried.
+Authorization creates the Payment, while subsequent operations act on an existing Payment. Recovery must account for this difference to avoid unnecessary bank requests and duplicate operations.
 
 **Trade-off:**
 
-The recovery process requires additional database checks and coordination between the idempotency service and payment persistence service.
+The recovery process requires additional database checks and coordination between the idempotency service, payment service, and persistence service.
 
 ---
 
 ## 12. Atomic Local Persistence
 
-**Decision:** Persist the authorized Payment, its history entry, and the completed idempotency response inside one database transaction.
+**Decision:** Persist each successful payment operation, its history entry, and its completed idempotency response inside one database transaction.
 
 **Implementation:**
 
-The `PaymentPersistenceServiceImpl` performs the following operations:
+The `PaymentPersistenceServiceImpl` handles the local persistence of the four payment operations.
 
-1. Lock the idempotency record.
-2. Verify the processing token.
-3. Create and save the authorized Payment.
-4. Associate the Payment with the idempotency record.
-5. Create the initial PaymentHistory entry.
-6. Map the Payment to the response DTO.
+The persistence process includes:
+
+1. Lock the relevant Payment record when one already exists.
+2. Lock the associated idempotency record.
+3. Verify the processing token.
+4. Create or update the Payment.
+5. Create the corresponding PaymentHistory entry.
+6. Map the updated Payment and bank response to the operation's response DTO.
 7. Serialize the response.
 8. Mark the idempotency record COMPLETED.
-9. Save the completed record.
+9. Save the completed idempotency record.
+
+Authorization creates a new Payment, while capture, void, and refund update an existing Payment.
 
 **Reason:**
 
@@ -280,7 +304,7 @@ Local database changes are atomic, but a successful external bank operation cann
 
 ## 13. Serialized Response Storage
 
-**Decision:** Store the serialized authorization response in the idempotency record.
+**Decision:** Store the serialized operation response in the idempotency record.
 
 **Reason:**
 
@@ -288,7 +312,9 @@ When a completed request is repeated, the gateway should return the original res
 
 **Implementation:**
 
-The response is serialized when the operation completes and deserialized when a completed request is replayed.
+The response is serialized when an operation completes and deserialized when a completed request is replayed.
+
+This applies to authorization, capture, void, and refund responses.
 
 **Trade-off:**
 
@@ -310,9 +336,12 @@ This separates the current payment state from its historical record.
 
 **Current implementation:**
 
-The authorization persistence flow records the initial transition:
+The gateway records the following transitions:
 
-`null → AUTHORIZED`
+- `null → AUTHORIZED`
+- `AUTHORIZED → CAPTURED`
+- `AUTHORIZED → VOIDED`
+- `CAPTURED → REFUNDED`
 
 **Trade-off:**
 
@@ -329,6 +358,8 @@ Maintaining payment history introduces additional database writes. Payment state
 - `HttpClientErrorException`: mark the idempotency record FAILED and rethrow the exception.
 - `HttpServerErrorException`: leave the record PROCESSING.
 - `ResourceAccessException`: leave the record PROCESSING.
+
+This classification applies to the bank operations handled by the gateway.
 
 **Reason:**
 
@@ -357,11 +388,17 @@ The mock bank provides:
 - Random server failures
 - Payment state restrictions
 
+**Implementation:**
+
+The gateway communicates with the mock bank through the `BankClient`, which uses Spring's `RestClient`.
+
+The gateway implements the corresponding authorization, capture, void, and refund flows.
+
 **Trade-off:**
 
 The mock bank cannot fully represent the behaviour, security requirements, availability guarantees, or integration constraints of a real banking provider.
 
-The current gateway implementation focuses on authorization and its recovery behaviour; the existence of other mock bank endpoints does not mean those operations are implemented in the gateway.
+A real provider integration would require adapting the client to the provider's API, authentication mechanism, error responses, and operational guarantees.
 
 ---
 
@@ -377,21 +414,23 @@ The current gateway implementation focuses on authorization and its recovery beh
 - Recovery eligibility
 - Failed record restart
 - Processing token ownership
+- Authorization, capture, void, and refund flows
+- Payment state validation
 - Payment persistence
 - Payment history persistence
 - Bank client requests and responses
 - Error handling
+- Concurrent idempotency requests
 
-**Confirmed test results:**
+**Latest verification result:**
 
-| Test class | Tests passed |
-|---|---:|
-| PaymentServiceImplTest | 21 |
-| IdempotencyServiceImplTest | 19 |
-| PaymentPersistenceServiceImplTest | 15 |
-| **Total** | **55** |
+The latest `./mvnw clean verify` run reported:
+- 156 tests executed
+- 0 test failures
+- 1 test error
+- The error occurred in `PaymentGatewayApplicationTests.contextLoads` because the application could not connect to PostgreSQL on port `5433`.
 
-Bank client and request hashing tests were also developed separately.
+The application-context test therefore still needs to pass before the full verification can be considered successful.
 
 **Trade-off:**
 
@@ -417,31 +456,9 @@ A production implementation would require additional controls for card-data hand
 
 ## 19. Deliberately Limited Scope
 
-The current implementation focuses on authorization and the engineering problems surrounding reliable payment processing.
+The current implementation focuses on the core payment lifecycle and the engineering problems surrounding reliable payment processing.
 
 The following are outside the current gateway implementation:
 
-- Capture, void, and refund service flows
 - Partial captures and refunds
 - Multi-currency support
-- Merchant onboarding
-- Order management
-- Real banking provider integrations
-- Kafka event publishing
-- Separate notification service
-- Automated background recovery
-- Full production PCI DSS compliance
-
-These may be considered future extensions, but they are not claimed as completed features.
-
----
-
-## Conclusion
-
-The central engineering challenge in this project is handling the uncertainty that occurs when a gateway communicates with an external banking service.
-
-A bank request can succeed even when the gateway never receives its response. A retry can cause duplicate operations if it is not handled correctly. Concurrent recovery attempts can also corrupt the state of an operation without proper ownership and locking.
-
-The implementation addresses these challenges through idempotency keys, request hashing, processing tokens, pessimistic locking, transaction boundaries, response replay, and recovery based on existing payment persistence.
-
-The focus has been on making the authorization flow reliable before expanding the gateway with additional payment operations and infrastructure.
