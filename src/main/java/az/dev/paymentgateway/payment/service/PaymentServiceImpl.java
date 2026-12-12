@@ -5,6 +5,7 @@ import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.request.CapturePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.RefundPaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.VoidPaymentResponse;
 import az.dev.paymentgateway.payment.entity.IdempotencyRecord;
 import az.dev.paymentgateway.payment.entity.Payment;
@@ -128,6 +129,63 @@ public class PaymentServiceImpl implements PaymentService {
         }
 
         return executeVoid(paymentId, newRecord.getProcessingToken(), newRecord);
+    }
+
+    @Override
+    public RefundPaymentResponse refundPayment(Long paymentId, String idempotencyKey) {
+        String requestHash = RequestHash.generateHash(paymentId);
+        Optional<IdempotencyRecord> idempotencyRecord = idempotencyRecordRepository.findByIdempotencyKey(idempotencyKey);
+
+        if (idempotencyRecord.isPresent()) {
+            return handleExistingRefundRecord(paymentId, idempotencyRecord.get(), requestHash);
+        }
+
+        Payment payment = paymentRepository.findByIdWithLock(paymentId).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Payment not found"));
+        if (payment.getPaymentStatus() != PaymentStatus.CAPTURED) throw new ResponseStatusException(HttpStatus.CONFLICT, "Payment is not captured");
+
+        IdempotencyRecord newRecord;
+        try {
+            newRecord = idempotencyService.createRecord(idempotencyKey, OperationType.REFUND, requestHash);
+        }
+        catch (DataIntegrityViolationException e) {
+            IdempotencyRecord concurrentRecord = idempotencyRecordRepository.findByIdempotencyKey(idempotencyKey).orElseThrow();
+
+            return handleExistingRefundRecord(paymentId, concurrentRecord, requestHash);
+        }
+
+        return executeRefund(paymentId, newRecord.getProcessingToken(), newRecord);
+    }
+
+
+
+    private RefundPaymentResponse handleExistingRefundRecord(Long paymentId, IdempotencyRecord idempotencyRecord, String requestHash) {
+        if (idempotencyRecord.getOperationType() != OperationType.REFUND) throw new IllegalArgumentException("Idempotency key belongs to a different operation");
+        if (!requestHash.equals(idempotencyRecord.getRequestHash())) throw new IllegalArgumentException("Idempotency key is being used with a different request");
+
+        if (idempotencyRecord.getStatus() == IdempotencyStatus.COMPLETED) {
+            try {
+                return objectMapper.readValue(idempotencyRecord.getResponse(), RefundPaymentResponse.class);
+            }
+            catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        if (idempotencyRecord.getStatus() == IdempotencyStatus.PROCESSING) {
+            RecoveryClaim recoveryClaim = idempotencyService.claimRecovery(idempotencyRecord.getIdempotencyKey());
+            IdempotencyRecord recoveredRecord = recoveryClaim.idempotencyRecord();
+            UUID processingToken = recoveredRecord.getProcessingToken();
+
+            return executeRefund(paymentId, processingToken, recoveredRecord);
+        }
+
+        if  (idempotencyRecord.getStatus() == IdempotencyStatus.FAILED) {
+            IdempotencyRecord restartRecord = idempotencyService.restartFailedRecord(idempotencyRecord.getIdempotencyKey());
+            UUID processingToken = restartRecord.getProcessingToken();
+            return executeRefund(paymentId, processingToken, restartRecord);
+        }
+
+        throw new IllegalStateException("Unsupported idempotency status");
     }
 
     private VoidPaymentResponse handleExistingVoidRecord(Long paymentId, IdempotencyRecord idempotencyRecord, String requestHash) {
@@ -290,5 +348,29 @@ public class PaymentServiceImpl implements PaymentService {
             throw exception;
         }
         return paymentPersistenceService.saveVoidedPayment(paymentId, bankVoidResponse, idempotencyRecord, processingToken);
+    }
+
+    private RefundPaymentResponse executeRefund(Long paymentId, UUID processingToken, IdempotencyRecord idempotencyRecord) {
+        Payment payment = paymentRepository.findById(paymentId).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Payment not found"));
+        if (payment.getPaymentStatus() != PaymentStatus.CAPTURED) throw new ResponseStatusException(HttpStatus.CONFLICT, "Payment is not captured");
+
+        BankRefundRequest bankRefundRequest = new BankRefundRequest();
+        bankRefundRequest.setAmount(payment.getAmount());
+        bankRefundRequest.setCaptureId(payment.getCaptureId());
+
+        BankRefundResponse bankRefundResponse;
+
+        try {
+            bankRefundResponse = bankClient.refund(bankRefundRequest, idempotencyRecord.getIdempotencyKey());
+        }
+        catch (HttpClientErrorException exception){
+            idempotencyService.failProcessing(idempotencyRecord.getIdempotencyKey(), processingToken);
+            throw exception;
+        }
+
+        catch (HttpServerErrorException | ResourceAccessException exception) {
+            throw exception;
+        }
+        return paymentPersistenceService.saveRefundedPayment(paymentId, bankRefundResponse, idempotencyRecord, processingToken);
     }
 }
