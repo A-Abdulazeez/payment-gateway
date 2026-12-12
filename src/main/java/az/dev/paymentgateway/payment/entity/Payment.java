@@ -78,6 +78,11 @@ public class Payment {
     @Setter
     private String voidId;
 
+    @Column
+    @Getter
+    @Setter
+    private String refundId;
+
     @Column(nullable = false, updatable = false)
     @Getter
     private Instant createdAt;
@@ -117,6 +122,15 @@ public class Payment {
 
         this.voidId = voidId;
         this.paymentStatus = PaymentStatus.VOIDED;
+    }
+
+    public void markRefunded (String refundId) {
+        if (this.paymentStatus != PaymentStatus.CAPTURED) {
+            throw new IllegalStateException("Payment status is not CAPTURED");
+        }
+
+        this.refundId = refundId;
+        this.paymentStatus = PaymentStatus.REFUNDED;
     }
 
 
