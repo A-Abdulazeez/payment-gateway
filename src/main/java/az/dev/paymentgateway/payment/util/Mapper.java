@@ -2,10 +2,12 @@ package az.dev.paymentgateway.payment.util;
 
 import az.dev.paymentgateway.payment.bank.BankAuthorizationRequest;
 import az.dev.paymentgateway.payment.bank.BankCaptureResponse;
+import az.dev.paymentgateway.payment.bank.BankRefundResponse;
 import az.dev.paymentgateway.payment.bank.BankVoidResponse;
 import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.RefundPaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.VoidPaymentResponse;
 import az.dev.paymentgateway.payment.entity.Payment;
 
@@ -61,5 +63,19 @@ public class Mapper {
         voidPaymentResponse.setVoidedAt(response.getVoidedAt());
 
         return voidPaymentResponse;
+    }
+
+    public static RefundPaymentResponse map(Payment payment, BankRefundResponse response) {
+        RefundPaymentResponse refundPaymentResponse = new RefundPaymentResponse();
+        refundPaymentResponse.setPaymentId(payment.getId());
+        refundPaymentResponse.setAmount(payment.getAmount());
+        refundPaymentResponse.setCurrency(payment.getCurrency());
+        refundPaymentResponse.setOrderId(payment.getOrderId());
+        refundPaymentResponse.setPaymentStatus(payment.getPaymentStatus());
+        refundPaymentResponse.setCaptureId(payment.getCaptureId());
+        refundPaymentResponse.setRefundId(response.getRefundId());
+        refundPaymentResponse.setRefundedAt(response.getRefundedAt());
+
+        return refundPaymentResponse;
     }
 }
