@@ -1309,47 +1309,54 @@ public class PaymentServiceImplTest {
         assertThrows(ResponseStatusException.class, () -> paymentService.voidPayment(paymentId, key));
     }
 
-//    @Test
-//    public void shouldHandleConcurrentVoidRequestWhenRecordAlreadyExists() throws Exception {
-//        Long paymentId = 1L;
-//        String key = "void-key-016";
-//
-//        IdempotencyRecord record = createVoidRecord(
-//                key, RequestHash.generateHash(paymentId));
-//        record.complete("stored-response");
-//
-//        when(idempotencyRecordRepository.findByIdempotencyKey(key))
-//                .thenReturn(Optional.empty())
-//                .thenReturn(Optional.of(record));
-//
-//        when(idempotencyService.createRecord(
-//                key, OperationType.VOID, RequestHash.generateHash(paymentId)))
-//                .thenThrow(new DataIntegrityViolationException("Duplicate key"));
-//
-//        VoidPaymentResponse storedResponse = new VoidPaymentResponse();
-//
-//        when(objectMapper.readValue("stored-response", VoidPaymentResponse.class)).thenReturn(storedResponse);
-//
-//        VoidPaymentResponse result = paymentService.voidPayment(paymentId, key);
-//
-//        assertSame(storedResponse, result);
-//    }
-//
-//    @Test
-//    public void shouldPropagateWhenConcurrentVoidRecordCannotBeFound() {
-//        Long paymentId = 1L;
-//        String key = "void-key-017";
-//
-//        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.empty());
-//
-//        when(paymentRepository.findByIdWithLock(paymentId)).thenReturn(Optional.of(mockAuthorizedPayment()));
-//
-//        when(idempotencyService.createRecord(
-//                key, OperationType.VOID, RequestHash.generateHash(paymentId)))
-//                .thenThrow(new DataIntegrityViolationException("Duplicate key"));
-//
-//        assertThrows(NoSuchElementException.class, () -> paymentService.voidPayment(paymentId, key));
-//    }
+    @Test
+    public void shouldHandleConcurrentVoidRequestWhenRecordAlreadyExists() throws Exception {
+        Long paymentId = 1L;
+        String key = "void-key-016";
+
+        IdempotencyRecord record = createVoidRecord(
+                key, RequestHash.generateHash(paymentId));
+        record.complete("stored-response");
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(record));
+
+        when(idempotencyService.createRecord(
+                key, OperationType.VOID, RequestHash.generateHash(paymentId)))
+                .thenThrow(new DataIntegrityViolationException("Duplicate key"));
+
+        Payment payment = mock(Payment.class);
+
+        when(payment.getPaymentStatus()).thenReturn(PaymentStatus.AUTHORIZED);
+
+        when(paymentRepository.findByIdWithLock(paymentId)).thenReturn(Optional.of(payment));
+
+        VoidPaymentResponse storedResponse = new VoidPaymentResponse();
+
+        when(objectMapper.readValue("stored-response", VoidPaymentResponse.class)).thenReturn(storedResponse);
+
+        VoidPaymentResponse result = paymentService.voidPayment(paymentId, key);
+
+        assertSame(storedResponse, result);
+    }
+
+    @Test
+    public void shouldPropagateWhenConcurrentVoidRecordCannotBeFound() {
+        Long paymentId = 1L;
+        String key = "void-key-017";
+
+        when(idempotencyRecordRepository.findByIdempotencyKey(key)).thenReturn(Optional.empty());
+
+        Payment payment = mockAuthorizedPayment();
+
+        when(paymentRepository.findByIdWithLock(paymentId)).thenReturn(Optional.of(payment));
+        when(idempotencyService.createRecord(
+                key, OperationType.VOID, RequestHash.generateHash(paymentId)))
+                .thenThrow(new DataIntegrityViolationException("Duplicate key"));
+
+        assertThrows(NoSuchElementException.class, () -> paymentService.voidPayment(paymentId, key));
+    }
 
     @Test
     public void shouldMarkVoidAsFailedWhenBankReturnsClientError() {
