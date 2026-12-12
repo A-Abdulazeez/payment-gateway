@@ -38,4 +38,13 @@ public class BankClient {
                 .retrieve()
                 .body(BankVoidResponse.class);
     }
+
+    public BankRefundResponse refund(BankRefundRequest bankRefundRequest, String idempotencyKey) {
+        return restClient.post()
+                .uri("/api/v1/refunds")
+                .header("Idempotency-Key", idempotencyKey)
+                .body(bankRefundRequest)
+                .retrieve()
+                .body(BankRefundResponse.class);
+    }
 }

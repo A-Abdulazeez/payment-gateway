@@ -188,5 +188,61 @@ public class BankClientTest {
         mockServer.verify();
     }
 
+    @Test
+    public void shouldSendRefundRequestSuccessfully() {
+        String key = "refund-test-001";
+
+        BankRefundRequest request = new BankRefundRequest();
+        request.setCaptureId("cap_test_001");
+        request.setAmount(10000L);
+
+        mockServer.expect(requestTo("http://localhost:8787/api/v1/refunds"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("Idempotency-Key", key))
+                .andExpect(content().contentType(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.capture_id").value("cap_test_001"))
+                .andExpect(jsonPath("$.amount").value(10000))
+                .andRespond(withSuccess("""
+                {
+                    "refund_id": "ref_test_001",
+                    "capture_id": "cap_test_001",
+                    "status": "refunded",
+                    "amount": 10000,
+                    "currency": "USD",
+                    "refunded_at": "2026-12-12T10:00:00Z"
+                }
+                """, MediaType.APPLICATION_JSON));
+
+        BankRefundResponse response = bankClient.refund(request, key);
+
+        assertNotNull(response);
+        assertEquals("ref_test_001", response.getRefundId());
+        assertEquals("cap_test_001", response.getCaptureId());
+        assertEquals("refunded", response.getStatus());
+        assertEquals(10000L, response.getAmount());
+        assertEquals("USD", response.getCurrency());
+        assertNotNull(response.getRefundedAt());
+
+        mockServer.verify();
+    }
+
+    @Test
+    public void shouldThrowWhenBankRejectsRefund() {
+        String key = "refund-rejected-001";
+
+        BankRefundRequest request = new BankRefundRequest();
+        request.setCaptureId("cap_test_001");
+        request.setAmount(10000L);
+
+        mockServer.expect(requestTo("http://localhost:8787/api/v1/refunds"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("Idempotency-Key", key))
+                .andRespond(withStatus(HttpStatus.CONFLICT));
+
+        assertThrows(HttpClientErrorException.class, () -> bankClient.refund(request, key));
+
+        mockServer.verify();
+    }
+
 
 }
