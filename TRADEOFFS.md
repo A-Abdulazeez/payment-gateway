@@ -428,9 +428,7 @@ The latest `./mvnw clean verify` run reported:
 - 156 tests executed
 - 0 test failures
 - 1 test error
-- The error occurred in `PaymentGatewayApplicationTests.contextLoads` because the application could not connect to PostgreSQL on port `5433`.
-
-The application-context test therefore still needs to pass before the full verification can be considered successful.
+- The error occurred in `PaymentGatewayApplicationTests.contextLoads` because PostgreSQL was unavailable on port `5433`. This was expected because the Docker Engine was deliberately not running during the test.
 
 **Trade-off:**
 
