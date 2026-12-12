@@ -2,10 +2,12 @@ package az.dev.paymentgateway.payment.service;
 
 import az.dev.paymentgateway.payment.bank.BankAuthorizationResponse;
 import az.dev.paymentgateway.payment.bank.BankCaptureResponse;
+import az.dev.paymentgateway.payment.bank.BankRefundResponse;
 import az.dev.paymentgateway.payment.bank.BankVoidResponse;
 import az.dev.paymentgateway.payment.dtos.request.AuthorizePaymentRequest;
 import az.dev.paymentgateway.payment.dtos.response.AuthorizePaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.CapturePaymentResponse;
+import az.dev.paymentgateway.payment.dtos.response.RefundPaymentResponse;
 import az.dev.paymentgateway.payment.dtos.response.VoidPaymentResponse;
 import az.dev.paymentgateway.payment.entity.IdempotencyRecord;
 import az.dev.paymentgateway.payment.entity.Payment;
@@ -136,6 +138,28 @@ public class PaymentPersistenceServiceImpl implements PaymentPersistenceService 
         String serializeResponseToJson = objectMapper.writeValueAsString(response);
         lockedIdempotencyRecord.complete(serializeResponseToJson);
         idempotencyRecordRepository.save(lockedIdempotencyRecord);
+
+        return response;
+    }
+
+    @Override
+    @Transactional
+    public RefundPaymentResponse saveRefundedPayment(Long paymentId, BankRefundResponse bankRefundResponse, IdempotencyRecord idempotencyRecord, UUID processingToken) {
+        Payment lockedPayment = paymentRepository.findByIdWithLock(paymentId).orElseThrow();
+        IdempotencyRecord lockedRecord = idempotencyRecordRepository.findByIdempotencyKeyLock(idempotencyRecord.getIdempotencyKey()).orElseThrow();
+        if (!processingToken.equals(lockedRecord.getProcessingToken())) throw new ResponseStatusException(HttpStatus.CONFLICT);
+
+        lockedPayment.markRefunded(bankRefundResponse.getRefundId());
+        PaymentHistory paymentHistory =  new PaymentHistory(
+                lockedPayment,
+                PaymentStatus.CAPTURED,
+                PaymentStatus.REFUNDED );
+        paymentHistoryRepository.save(paymentHistory);
+
+        RefundPaymentResponse response = map(lockedPayment, bankRefundResponse);
+        String serializeResponseToJson = objectMapper.writeValueAsString(response);
+        lockedRecord.complete(serializeResponseToJson);
+        idempotencyRecordRepository.save(lockedRecord);
 
         return response;
     }
